@@ -173,6 +173,13 @@ export class OpenAI implements LLM, ObserverAware {
     this.observer = observer
   }
 
+  /**
+   * Known limitation (fork/join branches): this stores `ctx` in an instance field, read back
+   * by `invoke()` when emitting `onEvent`. Safe only when one step runs at a time — if this
+   * instance is shared across concurrent fork branches (the normal setup, one instance provided
+   * once), concurrent branches race on this field and telemetry may be attributed to the wrong
+   * branch/step. Not fixed in this release; see @noetaris/harness-openai's README.
+   */
   setStepContext(ctx: StepContext): void {
     this.stepContext = ctx
   }
