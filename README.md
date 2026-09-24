@@ -57,6 +57,8 @@ generation parameters `temperature`, `maxTokens`, `topP`, and `seed`.
 
 ### Image input
 
+Image input needs `@noetaris/harness-types` 0.5.0 or later.
+
 A `user` message can carry images next to text. Pass blocks instead of a string:
 
 ```ts
