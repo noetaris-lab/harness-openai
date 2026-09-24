@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import type { Message } from '@noetaris/harness-types'
 import { OpenAI } from './openai.js'
 
 // minimal stop response used across multiple test cases
@@ -628,6 +629,151 @@ describe('OpenAI', () => {
         'llm.response',
         expect.any(Object),
       )
+    })
+
+  })
+
+  describe('Group 7: Image input', () => {
+
+    const SUPPORTED = 'image/jpeg, image/png, image/gif, image/webp'
+    const unsupportedMessage = (mediaType: string) =>
+      `Unsupported image media type "${mediaType}" for OpenAI. Supported: ${SUPPORTED}.`
+
+    it('maps [text, image] to a text part and an image_url part with a base64 data URL', async () => {
+      // arrange
+      const adapter = new OpenAI('gpt-4o')
+
+      // act
+      await adapter.invoke([
+        { role: 'user', content: [{ type: 'text', text: 'Check my work' }, { type: 'image', data: 'iVBORw0KGgo=', mediaType: 'image/png' }] },
+      ])
+
+      // assert
+      expect(mockCreate).toHaveBeenCalledWith(expect.objectContaining({
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Check my work' },
+              { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } },
+            ],
+          },
+        ],
+      }))
+    })
+
+    it('keeps block order and maps every image with its own media type', async () => {
+      // arrange
+      const adapter = new OpenAI('gpt-4o')
+
+      // act
+      await adapter.invoke([
+        {
+          role: 'user',
+          content: [
+            { type: 'image', data: 'IMG1', mediaType: 'image/jpeg' },
+            { type: 'text', text: 'compare' },
+            { type: 'image', data: 'IMG2', mediaType: 'image/webp' },
+          ],
+        },
+      ])
+
+      // assert
+      expect(mockCreate.mock.calls[0]?.[0].messages[0].content).toEqual([
+        { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,IMG1' } },
+        { type: 'text', text: 'compare' },
+        { type: 'image_url', image_url: { url: 'data:image/webp;base64,IMG2' } },
+      ])
+    })
+
+    it.each(['image/jpeg', 'image/gif', 'image/webp'])('accepts %s and puts it in the data URL prefix', async (mediaType) => {
+      // arrange
+      const adapter = new OpenAI('gpt-4o')
+
+      // act
+      await adapter.invoke([{ role: 'user', content: [{ type: 'image', data: 'AAAA', mediaType }] }])
+
+      // assert
+      expect(mockCreate.mock.calls[0]?.[0].messages[0].content).toEqual([
+        { type: 'image_url', image_url: { url: `data:${mediaType};base64,AAAA` } },
+      ])
+    })
+
+    it.each(['image/bmp', 'image/PNG', ''])('rejects unsupported media type "%s" with a clear error and does not call the SDK', async (mediaType) => {
+      // arrange
+      const adapter = new OpenAI('gpt-4o')
+
+      // act
+      const result = adapter.invoke([{ role: 'user', content: [{ type: 'image', data: 'AAAA', mediaType }] }])
+
+      // assert
+      await expect(result).rejects.toThrow(unsupportedMessage(mediaType))
+      expect(mockCreate).not.toHaveBeenCalled()
+    })
+
+    it('emits no observer event when an image media type is rejected', async () => {
+      // arrange
+      const adapter = new OpenAI('gpt-4o')
+      const observer = { onEvent: vi.fn() }
+      adapter.bindObserver(observer)
+
+      // act
+      const result = adapter.invoke([{ role: 'user', content: [{ type: 'image', data: 'AAAA', mediaType: 'image/bmp' }] }])
+
+      // assert
+      await expect(result).rejects.toThrow(unsupportedMessage('image/bmp'))
+      expect(observer.onEvent).not.toHaveBeenCalled()
+    })
+
+    it('rejects an unsupported image in an earlier message even when the last message is valid', async () => {
+      // arrange
+      const adapter = new OpenAI('gpt-4o')
+      const messages: Message[] = [
+        { role: 'user', content: [{ type: 'image', data: 'AAAA', mediaType: 'image/bmp' }] },
+        { role: 'assistant', content: 'I see it' },
+        { role: 'user', content: [{ type: 'text', text: 'and now?' }, { type: 'image', data: 'BBBB', mediaType: 'image/png' }] },
+      ]
+
+      // act
+      const result = adapter.invoke(messages)
+
+      // assert
+      await expect(result).rejects.toThrow(unsupportedMessage('image/bmp'))
+      expect(mockCreate).not.toHaveBeenCalled()
+    })
+
+    it('uses data verbatim in the URL without validating or rewriting it', async () => {
+      // arrange
+      const adapter = new OpenAI('gpt-4o')
+
+      // act
+      await adapter.invoke([{ role: 'user', content: [{ type: 'image', data: 'data:image/png;base64,AAA', mediaType: 'image/png' }] }])
+
+      // assert
+      expect(mockCreate.mock.calls[0]?.[0].messages[0].content).toEqual([
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,data:image/png;base64,AAA' } },
+      ])
+    })
+
+    it('passes an empty array, a text-only array and an empty text part through as arrays', async () => {
+      // arrange
+      const adapter = new OpenAI('gpt-4o')
+
+      // act
+      await adapter.invoke([
+        { role: 'user', content: [] },
+        { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+        { role: 'user', content: [{ type: 'text', text: '' }] },
+      ])
+
+      // assert
+      expect(mockCreate).toHaveBeenCalledWith(expect.objectContaining({
+        messages: [
+          { role: 'user', content: [] },
+          { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+          { role: 'user', content: [{ type: 'text', text: '' }] },
+        ],
+      }))
     })
 
   })

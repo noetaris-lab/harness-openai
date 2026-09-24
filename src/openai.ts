@@ -1,4 +1,4 @@
-import type { LLM, Message, Tool, ToolCall, LLMResponse, LLMUsageEvent, LLMRequestEvent } from '@noetaris/harness-types'
+import type { LLM, Message, ContentBlock, Tool, ToolCall, LLMResponse, LLMUsageEvent, LLMRequestEvent } from '@noetaris/harness-types'
 import type { ObserverAware, Observer, StepContext } from '@noetaris/harness'
 import OpenAISDK from 'openai'
 import { getContextWindow } from '@noetaris/harness-openai-models'
@@ -47,9 +47,15 @@ type OpenAITool = {
   }
 }
 
+const SUPPORTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const
+
+type OpenAIUserContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } }
+
 type OpenAIUserMessage = {
   role: 'user'
-  content: string
+  content: string | OpenAIUserContentPart[]
 }
 
 type OpenAIAssistantMessage = {
@@ -66,10 +72,31 @@ type OpenAIToolMessage = {
 
 type OpenAIMessage = OpenAIUserMessage | OpenAIAssistantMessage | OpenAIToolMessage
 
+function isSupportedImageType(mediaType: string): boolean {
+  // as: includes() on a readonly tuple of literals only accepts those literals; mediaType is any string
+  return (SUPPORTED_IMAGE_TYPES as readonly string[]).includes(mediaType)
+}
+
+// string in, string out; a block array maps to a new array of OpenAI content parts
+function translateUserContent(content: string | ContentBlock[]): string | OpenAIUserContentPart[] {
+  if (typeof content === 'string') return content
+
+  return content.map((block): OpenAIUserContentPart => {
+    if (block.type === 'text') return { type: 'text', text: block.text }
+
+    if (!isSupportedImageType(block.mediaType)) {
+      throw new Error(
+        `Unsupported image media type "${block.mediaType}" for OpenAI. Supported: ${SUPPORTED_IMAGE_TYPES.join(', ')}.`
+      )
+    }
+    return { type: 'image_url', image_url: { url: `data:${block.mediaType};base64,${block.data}` } }
+  })
+}
+
 function translateMessages(messages: Message[]): OpenAIMessage[] {
   return messages.map((msg): OpenAIMessage => {
     if (msg.role === 'user') {
-      return { role: 'user', content: msg.content }
+      return { role: 'user', content: translateUserContent(msg.content) }
     }
     if (msg.role === 'assistant') {
       if (msg.toolCalls && msg.toolCalls.length > 0) {
