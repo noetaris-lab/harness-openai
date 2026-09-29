@@ -52,8 +52,7 @@ Implements `LLM` and `ObserverAware`. `OpenAIOptions` accepts `apiKey` and the
 generation parameters `temperature`, `maxTokens`, `topP`, and `seed`.
 
 - **`invoke(messages, options?)`** — translates harness `Message[]` and `Tool[]` to OpenAI format, calls `chat.completions.create()`, and maps the response back to an `LLMResponse` (including `tool_calls` extraction and a required `usage: { inputTokens, outputTokens, contextWindowSize? }` field; `contextWindowSize` is resolved from `@noetaris/harness-openai-models`).
-- **`bindObserver(observer)`** — attaches an `Observer`. Each `invoke` emits an `"llm.request"` event (`{ modelId, providerName: 'openai' }`) before the call and an `"llm.response"` event (`{ tokens: { input, output }, modelId, stopReason, providerName, contextWindowSize? }`) from the response `usage` after it.
-- **`setStepContext(ctx)`** — sets the `StepContext` attached to emitted events; called by the harness before each step.
+- **`withTelemetry(telemetry)`** — returns a per-call-scoped view of the adapter (an `LLM`). The harness calls it once per step, and once per branch, and installs the result as `ctx.llm`, so telemetry travels with each call — concurrent fork branches that share one instance are attributed to their own branch, with no shared field to race on. Callers outside `agent.run()` can instead pass `telemetry` on `invoke`'s options. Each `invoke` emits an `"llm.request"` event (`{ modelId, providerName: 'openai', callId }`) before the call and an `"llm.response"` event (`{ tokens: { input, output }, modelId, stopReason, providerName, contextWindowSize?, callId }`) from the response `usage` after it; the two share one `callId` so an observer can pair request with response.
 
 ### Image input
 
@@ -86,8 +85,6 @@ const response = await llm.invoke([
 - **String content** is sent as before. An array becomes one part per block, in the same order.
 - The adapter does not check that the model can read images. The provider decides.
 - Images kept in session state are stored again on every run. See [Large media in session state](https://github.com/noetaris-lab/harness/blob/main/LIMITATIONS.md).
-
-> **Known limitation (fork/join branches):** `setStepContext` stores the given `StepContext` in an instance field and `invoke()` reads it back when emitting `onEvent`. This is safe when one step runs at a time, but not when a single `OpenAI` instance is shared across concurrent fork branches (the normal setup — one instance provided once via `h.provide('llm', ...)`): concurrent branches can race on that stored field, and telemetry may be attributed to the wrong branch/step. Not fixed in this release — a correct fix means passing `StepContext` through the call instead of storing it, which is a larger, separate change. If you use `@noetaris/harness`'s fork/join feature with this adapter, treat per-step LLM telemetry as unreliable for concurrently-running branches.
 
 ### `MockOpenAI`
 
