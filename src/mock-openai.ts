@@ -1,5 +1,6 @@
 import type { LLM, Message, Tool, LLMResponse, LLMUsageEvent, LLMRequestEvent } from '@noetaris/harness-types'
-import type { ObserverAware, Observer, StepContext } from '@noetaris/harness'
+import { randomUUID } from 'node:crypto'
+import type { ObserverAware, TelemetryContext } from '@noetaris/harness'
 
 /** Thrown by {@link MockOpenAI} when `invoke` is called with no responses queued. */
 export class MockOpenAIEmptyQueueError extends Error {
@@ -8,8 +9,6 @@ export class MockOpenAIEmptyQueueError extends Error {
     this.name = 'MockOpenAIEmptyQueueError'
   }
 }
-
-const ZEROED_STEP_CONTEXT: StepContext = { agentId: '', sessionId: '', stepName: '' }
 
 /**
  * In-memory test double for {@link OpenAI}.
@@ -27,8 +26,6 @@ export class MockOpenAI implements LLM, ObserverAware {
   lastMessages: Message[] = []
 
   private queue: LLMResponse[] = []
-  private observer: Observer = {}
-  private stepContext: StepContext = ZEROED_STEP_CONTEXT
 
   /**
    * @param responses - One or more responses to queue up front.
@@ -45,18 +42,15 @@ export class MockOpenAI implements LLM, ObserverAware {
     this.queue.push(...items)
   }
 
-  bindObserver(observer: Observer): void {
-    this.observer = observer
+  withTelemetry(tc: TelemetryContext): LLM {
+    return { invoke: (messages, options) => this.invoke(messages, { ...options, telemetry: tc }) }
   }
 
-  setStepContext(ctx: StepContext): void {
-    this.stepContext = ctx
-  }
-
-  async invoke(messages: Message[], options?: { tools?: Tool[] }): Promise<LLMResponse> {
-    void options
-    const requestEvent: LLMRequestEvent = { modelId: 'mock', providerName: 'mock' }
-    this.observer.onEvent?.(this.stepContext, 'llm.request', requestEvent)
+  async invoke(messages: Message[], options?: { tools?: Tool[]; telemetry?: TelemetryContext }): Promise<LLMResponse> {
+    const tc = options?.telemetry
+    const callId = randomUUID()
+    const requestEvent: LLMRequestEvent = { modelId: 'mock', providerName: 'mock', callId }
+    tc?.observer.onEvent?.(tc.stepContext, 'llm.request', requestEvent)
 
     if (this.queue.length === 0) {
       throw new MockOpenAIEmptyQueueError()
@@ -74,8 +68,9 @@ export class MockOpenAI implements LLM, ObserverAware {
       modelId:    'mock',
       stopReason: response.stopReason,
       providerName: 'mock',
+      callId,
     }
-    this.observer.onEvent?.(this.stepContext, 'llm.response', event)
+    tc?.observer.onEvent?.(tc.stepContext, 'llm.response', event)
 
     return response
   }

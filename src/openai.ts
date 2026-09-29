@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto'
 import type { LLM, Message, ContentBlock, Tool, ToolCall, LLMResponse, LLMUsageEvent, LLMRequestEvent } from '@noetaris/harness-types'
-import type { ObserverAware, Observer, StepContext } from '@noetaris/harness'
+import type { ObserverAware, TelemetryContext } from '@noetaris/harness'
 import OpenAISDK from 'openai'
 import { getContextWindow } from '@noetaris/harness-openai-models'
 
@@ -165,8 +166,6 @@ function normalizeResponse(response: { choices: Array<{ message: { content: stri
   }
 }
 
-const ZEROED_STEP_CONTEXT: StepContext = { agentId: '', sessionId: '', stepName: '' }
-
 /**
  * {@link LLM} adapter for the OpenAI Chat Completions API.
  *
@@ -183,8 +182,6 @@ export class OpenAI implements LLM, ObserverAware {
   private readonly client: OpenAISDK
   private readonly model: string
   private readonly options: OpenAIOptions | undefined
-  private observer: Observer = {}
-  private stepContext: StepContext = ZEROED_STEP_CONTEXT
 
   /**
    * @param model - OpenAI model ID, e.g. `'gpt-4o-mini'`.
@@ -196,27 +193,18 @@ export class OpenAI implements LLM, ObserverAware {
     this.client = new OpenAISDK({ apiKey: options?.apiKey })
   }
 
-  bindObserver(observer: Observer): void {
-    this.observer = observer
+  withTelemetry(tc: TelemetryContext): LLM {
+    return { invoke: (messages, options) => this.invoke(messages, { ...options, telemetry: tc }) }
   }
 
-  /**
-   * Known limitation (fork/join branches): this stores `ctx` in an instance field, read back
-   * by `invoke()` when emitting `onEvent`. Safe only when one step runs at a time — if this
-   * instance is shared across concurrent fork branches (the normal setup, one instance provided
-   * once), concurrent branches race on this field and telemetry may be attributed to the wrong
-   * branch/step. Not fixed in this release; see @noetaris/harness-openai's README.
-   */
-  setStepContext(ctx: StepContext): void {
-    this.stepContext = ctx
-  }
-
-  async invoke(messages: Message[], options?: { tools?: Tool[] }): Promise<LLMResponse> {
+  async invoke(messages: Message[], options?: { tools?: Tool[]; telemetry?: TelemetryContext }): Promise<LLMResponse> {
     const translatedMessages = translateMessages(messages)
     const tools = options?.tools
+    const tc = options?.telemetry
+    const callId = randomUUID()
 
-    const requestEvent: LLMRequestEvent = { modelId: this.model, providerName: 'openai' }
-    this.observer.onEvent?.(this.stepContext, 'llm.request', requestEvent)
+    const requestEvent: LLMRequestEvent = { modelId: this.model, providerName: 'openai', callId }
+    tc?.observer.onEvent?.(tc.stepContext, 'llm.request', requestEvent)
 
     const response = await this.client.chat.completions.create({
       model: this.model,
@@ -279,9 +267,10 @@ export class OpenAI implements LLM, ObserverAware {
       modelId:    this.model,
       stopReason: result.stopReason,
       providerName: 'openai',
+      callId,
       ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
     }
-    this.observer.onEvent?.(this.stepContext, 'llm.response', event)
+    tc?.observer.onEvent?.(tc.stepContext, 'llm.response', event)
 
     return result
   }

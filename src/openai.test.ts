@@ -33,8 +33,6 @@ describe('OpenAI', () => {
         usage: { prompt_tokens: 10, completion_tokens: 5 },
       })
       const adapter = new OpenAI('gpt-4o')
-      const observer = { onEvent: vi.fn() }
-      adapter.bindObserver(observer)
 
       // act
       const result = await adapter.invoke([{ role: 'user', content: 'hello' }])
@@ -280,100 +278,12 @@ describe('OpenAI', () => {
 
   })
 
-  describe('Group 4: Observer wiring and StepContext', () => {
-
-    it('calls observer.onEvent with correct payload after successful invoke', async () => {
-      // arrange
-      mockCreate.mockResolvedValue({
-        choices: [{ message: { role: 'assistant', content: 'hi', tool_calls: undefined }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 12, completion_tokens: 7 },
-      })
-      const adapter = new OpenAI('gpt-4o')
-      const observer = { onEvent: vi.fn() }
-      adapter.bindObserver(observer)
-      const stepCtx = { agentId: 'agent-1', sessionId: 'sess-1', stepName: 'step-1' }
-      adapter.setStepContext(stepCtx)
-
-      // act
-      await adapter.invoke([{ role: 'user', content: 'hello' }])
-
-      // assert
-      expect(observer.onEvent).toHaveBeenCalledWith(
-        { agentId: 'agent-1', sessionId: 'sess-1', stepName: 'step-1' },
-        'llm.response',
-        expect.objectContaining({ tokens: { input: 12, output: 7 }, modelId: 'gpt-4o', stopReason: 'end', providerName: 'openai' }),
-      )
-    })
-
-    it('does not throw when observer is NOOP ({} with no onEvent method)', async () => {
-      // arrange
-      const adapter = new OpenAI('gpt-4o')
-      adapter.bindObserver({})
-
-      // act / assert
-      await expect(adapter.invoke([{ role: 'user', content: 'hi' }])).resolves.not.toThrow()
-    })
-
-    it('uses zeroed StepContext when setStepContext was never called', async () => {
-      // arrange
-      mockCreate.mockResolvedValue({
-        choices: [{ message: { role: 'assistant', content: 'hi', tool_calls: undefined }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 5, completion_tokens: 2 },
-      })
-      const adapter = new OpenAI('gpt-4o')
-      const observer = { onEvent: vi.fn() }
-      adapter.bindObserver(observer)
-
-      // act
-      await adapter.invoke([{ role: 'user', content: 'hello' }])
-
-      // assert
-      expect(observer.onEvent).toHaveBeenCalledWith(
-        { agentId: '', sessionId: '', stepName: '' },
-        'llm.response',
-        expect.any(Object),
-      )
-    })
-
-    it('uses the StepContext from setStepContext in observer event', async () => {
-      // arrange
-      mockCreate.mockResolvedValue({
-        choices: [{ message: { role: 'assistant', content: 'done', tool_calls: undefined }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 8, completion_tokens: 3 },
-      })
-      const adapter = new OpenAI('gpt-4o')
-      const observer = { onEvent: vi.fn() }
-      adapter.bindObserver(observer)
-      adapter.setStepContext({ agentId: 'my-agent', sessionId: 'my-sess', stepName: 'my-step' })
-
-      // act
-      await adapter.invoke([{ role: 'user', content: 'hi' }])
-
-      // assert
-      expect(observer.onEvent).toHaveBeenCalledWith(
-        { agentId: 'my-agent', sessionId: 'my-sess', stepName: 'my-step' },
-        'llm.response',
-        expect.any(Object),
-      )
-    })
-
-  })
+  // Group 4 (Observer wiring and StepContext) moved to telemetry.test.ts: per-call
+  // emission with token/metadata payload, stepContext attribution, and the no-onEvent case.
 
   describe('Group 5: Error propagation', () => {
 
-    it('propagates OpenAI API error from SDK — llm.response not emitted', async () => {
-      // arrange
-      const apiError = new Error('401 Unauthorized')
-      mockCreate.mockRejectedValue(apiError)
-      const adapter = new OpenAI('gpt-4o')
-      const observer = { onEvent: vi.fn() }
-      adapter.bindObserver(observer)
-
-      // act / assert
-      await expect(adapter.invoke([{ role: 'user', content: 'hi' }])).rejects.toThrow('401 Unauthorized')
-      const eventTypes = observer.onEvent.mock.calls.map((c: unknown[]) => c[1])
-      expect(eventTypes).not.toContain('llm.response')
-    })
+    // "API error — llm.response not emitted" → telemetry.test.ts.
 
     it('propagates network error from SDK', async () => {
       // arrange
@@ -390,10 +300,11 @@ describe('OpenAI', () => {
       mockCreate.mockResolvedValue({ choices: [], usage: { prompt_tokens: 5, completion_tokens: 0 } })
       const adapter = new OpenAI('gpt-4o')
       const observer = { onEvent: vi.fn() }
-      adapter.bindObserver(observer)
 
       // act / assert
-      await expect(adapter.invoke([{ role: 'user', content: 'hi' }])).rejects.toThrow('OpenAI response contained no choices')
+      await expect(adapter.invoke([{ role: 'user', content: 'hi' }], {
+        telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+      })).rejects.toThrow('OpenAI response contained no choices')
       const eventTypes = observer.onEvent.mock.calls.map((c: unknown[]) => c[1])
       expect(eventTypes).not.toContain('llm.response')
     })
@@ -515,10 +426,11 @@ describe('OpenAI', () => {
       })
       const adapter = new OpenAI('gpt-4o-mini', { temperature: 0.5, maxTokens: 100 })
       const onEvent = vi.fn()
-      adapter.bindObserver({ onEvent })
 
       // act
-      await adapter.invoke([{ role: 'user', content: 'hello' }])
+      await adapter.invoke([{ role: 'user', content: 'hello' }], {
+        telemetry: { observer: { onEvent }, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+      })
 
       // assert
       expect(onEvent).toHaveBeenCalledWith(
@@ -536,50 +448,38 @@ describe('OpenAI', () => {
       // arrange
       const mockObserver = { onEvent: vi.fn() }
       const adapter = new OpenAI('gpt-4o-mini')
-      adapter.bindObserver(mockObserver)
 
       // act
-      await adapter.invoke([{ role: 'user', content: 'hello' }], { tools: [{ name: 'search', description: 'search', inputSchema: {} }] })
+      await adapter.invoke([{ role: 'user', content: 'hello' }], {
+        tools: [{ name: 'search', description: 'search', inputSchema: {} }],
+        telemetry: { observer: mockObserver, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+      })
 
       // assert
       expect(mockObserver.onEvent.mock.calls[0]?.[1]).toBe('llm.request')
-      expect(mockObserver.onEvent.mock.calls[0]?.[2]).toEqual({ modelId: 'gpt-4o-mini', providerName: 'openai' })
+      expect(mockObserver.onEvent.mock.calls[0]?.[2]).toMatchObject({ modelId: 'gpt-4o-mini', providerName: 'openai' })
       expect(mockCreate).toHaveBeenCalledOnce()
       expect(mockObserver.onEvent.mock.invocationCallOrder[0] ?? 0).toBeLessThan(mockCreate.mock.invocationCallOrder[0] ?? 0)
     })
 
-    it('emits "llm.request" before "llm.response" on success; no optional content fields', async () => {
+    it('"llm.request" payload excludes messages and tools; "llm.response" excludes output', async () => {
       // arrange
       const mockObserver = { onEvent: vi.fn() }
       const adapter = new OpenAI('gpt-4o-mini')
-      adapter.bindObserver(mockObserver)
 
       // act
-      await adapter.invoke([{ role: 'user', content: 'hi' }])
+      await adapter.invoke([{ role: 'user', content: 'hi' }], {
+        telemetry: { observer: mockObserver, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+      })
 
       // assert
-      expect(mockObserver.onEvent).toHaveBeenCalledTimes(2)
-      expect(mockObserver.onEvent.mock.calls[0]?.[1]).toBe('llm.request')
-      expect(mockObserver.onEvent.mock.calls[1]?.[1]).toBe('llm.response')
+      expect(mockObserver.onEvent.mock.calls.map(c => c[1])).toEqual(['llm.request', 'llm.response'])
       expect(mockObserver.onEvent.mock.calls[0]?.[2]).not.toHaveProperty('messages')
       expect(mockObserver.onEvent.mock.calls[0]?.[2]).not.toHaveProperty('tools')
       expect(mockObserver.onEvent.mock.calls[1]?.[2]).not.toHaveProperty('output')
     })
 
-    it('emits "llm.request" before SDK throw and does not emit "llm.response" on error', async () => {
-      // arrange
-      mockCreate.mockRejectedValue(new Error('RateLimitError'))
-      const mockObserver = { onEvent: vi.fn() }
-      const adapter = new OpenAI('gpt-4o-mini')
-      adapter.bindObserver(mockObserver)
-
-      // act
-      await expect(adapter.invoke([{ role: 'user', content: 'hi' }])).rejects.toThrow('RateLimitError')
-
-      // assert
-      expect(mockObserver.onEvent).toHaveBeenCalledTimes(1)
-      expect(mockObserver.onEvent.mock.calls[0]?.[1]).toBe('llm.request')
-    })
+    // "before SDK throw, no llm.response" → telemetry.test.ts.
 
   })
 
@@ -596,40 +496,8 @@ describe('OpenAI', () => {
       expect(mockCreate).toHaveBeenCalledWith(expect.objectContaining({ messages: [] }))
     })
 
-    it('second bindObserver call replaces first — subsequent invokes use new observer', async () => {
-      // arrange
-      const adapter = new OpenAI('gpt-4o')
-      const firstObserver = { onEvent: vi.fn() }
-      const secondObserver = { onEvent: vi.fn() }
-      adapter.bindObserver(firstObserver)
-      adapter.bindObserver(secondObserver)
-
-      // act
-      await adapter.invoke([{ role: 'user', content: 'hello' }])
-
-      // assert
-      expect(secondObserver.onEvent).toHaveBeenCalled()
-      expect(firstObserver.onEvent).not.toHaveBeenCalled()
-    })
-
-    it('last setStepContext call wins when called multiple times before invoke', async () => {
-      // arrange
-      const adapter = new OpenAI('gpt-4o')
-      const observer = { onEvent: vi.fn() }
-      adapter.bindObserver(observer)
-      adapter.setStepContext({ agentId: 'a1', sessionId: 's1', stepName: 'step-old' })
-      adapter.setStepContext({ agentId: 'a1', sessionId: 's1', stepName: 'step-new' })
-
-      // act
-      await adapter.invoke([{ role: 'user', content: 'hi' }])
-
-      // assert
-      expect(observer.onEvent).toHaveBeenCalledWith(
-        { agentId: 'a1', sessionId: 's1', stepName: 'step-new' },
-        'llm.response',
-        expect.any(Object),
-      )
-    })
+    // Per-instance observer/StepContext rebinding no longer exists (telemetry is per call);
+    // the old "second bindObserver replaces first" / "last setStepContext wins" tests are removed.
 
   })
 
@@ -715,10 +583,12 @@ describe('OpenAI', () => {
       // arrange
       const adapter = new OpenAI('gpt-4o')
       const observer = { onEvent: vi.fn() }
-      adapter.bindObserver(observer)
 
       // act
-      const result = adapter.invoke([{ role: 'user', content: [{ type: 'image', data: 'AAAA', mediaType: 'image/bmp' }] }])
+      const result = adapter.invoke(
+        [{ role: 'user', content: [{ type: 'image', data: 'AAAA', mediaType: 'image/bmp' }] }],
+        { telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } } },
+      )
 
       // assert
       await expect(result).rejects.toThrow(unsupportedMessage('image/bmp'))

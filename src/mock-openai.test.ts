@@ -119,69 +119,7 @@ describe('MockOpenAI', () => {
 
   })
 
-  describe('Group 4: Observer integration', () => {
-
-    it('fires onEvent with correct event type and payload after invoke', async () => {
-      // arrange
-      const response: LLMResponse = { text: 'hi', toolCalls: [], stopReason: 'end', usage: { inputTokens: 0, outputTokens: 0 } }
-      const mock = new MockOpenAI(response)
-      const observer = { onEvent: vi.fn() }
-      mock.bindObserver(observer)
-      const ctx: StepContext = { agentId: 'a1', sessionId: 's1', stepName: 'step1' }
-      mock.setStepContext(ctx)
-
-      // act
-      await mock.invoke([])
-
-      // assert
-      expect(observer.onEvent).toHaveBeenCalledWith(ctx, 'llm.response', { tokens: { input: 0, output: 0 }, modelId: 'mock', stopReason: 'end', providerName: 'mock' })
-    })
-
-    it('passes the StepContext from setStepContext to onEvent', async () => {
-      // arrange
-      const mock = new MockOpenAI({ text: 'hi', toolCalls: [], stopReason: 'end', usage: { inputTokens: 0, outputTokens: 0 } })
-      const observer = { onEvent: vi.fn() }
-      mock.bindObserver(observer)
-      const ctx: StepContext = { agentId: 'agent-99', sessionId: 'sess-42', stepName: 'my-step' }
-      mock.setStepContext(ctx)
-
-      // act
-      await mock.invoke([])
-
-      // assert
-      expect(observer.onEvent).toHaveBeenCalledWith(ctx, 'llm.response', expect.any(Object))
-    })
-
-    it('passes default StepContext to onEvent when setStepContext is never called', async () => {
-      // arrange
-      const mock = new MockOpenAI({ text: 'hi', toolCalls: [], stopReason: 'end', usage: { inputTokens: 0, outputTokens: 0 } })
-      const observer = { onEvent: vi.fn() }
-      mock.bindObserver(observer)
-
-      // act
-      await mock.invoke([])
-
-      // assert
-      expect(observer.onEvent).toHaveBeenCalledWith(
-        { agentId: '', sessionId: '', stepName: '' },
-        'llm.response',
-        expect.any(Object)
-      )
-    })
-
-    it('does not throw when observer is a NOOP object with no onEvent method', async () => {
-      // arrange
-      const mock = new MockOpenAI({ text: 'hi', toolCalls: [], stopReason: 'end', usage: { inputTokens: 0, outputTokens: 0 } })
-      mock.bindObserver({})
-
-      // act
-      const result = await mock.invoke([])
-
-      // assert
-      expect(result).toBeDefined()
-    })
-
-  })
+  // Group 4 (Observer integration) moved to telemetry.test.ts.
 
   describe('Group 5: lastMessages tracking', () => {
 
@@ -216,29 +154,30 @@ describe('MockOpenAI', () => {
 
   describe('Group 8: "llm.request" emission', () => {
 
-    it('emits "llm.request" with modelId: "mock" and providerName: "mock" before dequeue', async () => {
+    const stepCtx: StepContext = { agentId: 'a', sessionId: 's', stepName: 'call' }
+
+    it('"llm.request" payload has modelId/providerName; "llm.response" excludes output', async () => {
       // arrange
       const response: LLMResponse = { text: 'hi', toolCalls: [], stopReason: 'end', usage: { inputTokens: 0, outputTokens: 0 } }
       const adapter = new MockOpenAI(response)
       const mockObserver = { onEvent: vi.fn() }
-      adapter.bindObserver(mockObserver)
 
       // act
-      await adapter.invoke([])
+      await adapter.invoke([], { telemetry: { observer: mockObserver, stepContext: stepCtx } })
 
       // assert
-      expect(mockObserver.onEvent.mock.calls[0]?.[1]).toBe('llm.request')
-      expect(mockObserver.onEvent.mock.calls[0]?.[2]).toEqual({ modelId: 'mock', providerName: 'mock' })
+      expect(mockObserver.onEvent.mock.calls.map(c => c[1])).toEqual(['llm.request', 'llm.response'])
+      expect(mockObserver.onEvent.mock.calls[0]?.[2]).toMatchObject({ modelId: 'mock', providerName: 'mock' })
+      expect(mockObserver.onEvent.mock.calls[1]?.[2]).not.toHaveProperty('output')
     })
 
     it('emits "llm.request" before MockOpenAIEmptyQueueError throw and does not emit "llm.response"', async () => {
       // arrange
       const adapter = new MockOpenAI()
       const mockObserver = { onEvent: vi.fn() }
-      adapter.bindObserver(mockObserver)
 
       // act
-      await expect(adapter.invoke([])).rejects.toThrow(MockOpenAIEmptyQueueError)
+      await expect(adapter.invoke([], { telemetry: { observer: mockObserver, stepContext: stepCtx } })).rejects.toThrow(MockOpenAIEmptyQueueError)
 
       // assert
       expect(mockObserver.onEvent).toHaveBeenCalledTimes(1)
@@ -260,22 +199,6 @@ describe('MockOpenAI', () => {
 
       // assert
       expect(result).toEqual(response)
-    })
-
-    it('onEvent fires on the most recently bound observer when bindObserver is called multiple times', async () => {
-      // arrange
-      const mock = new MockOpenAI({ text: 'hi', toolCalls: [], stopReason: 'end', usage: { inputTokens: 0, outputTokens: 0 } })
-      const obs1 = { onEvent: vi.fn() }
-      const obs2 = { onEvent: vi.fn() }
-      mock.bindObserver(obs1)
-      mock.bindObserver(obs2)
-
-      // act
-      await mock.invoke([])
-
-      // assert
-      expect(obs2.onEvent).toHaveBeenCalled()
-      expect(obs1.onEvent).not.toHaveBeenCalled()
     })
 
     it('returns configured response and sets lastMessages to empty array when invoked with empty messages', async () => {

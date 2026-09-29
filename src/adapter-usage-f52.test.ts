@@ -45,10 +45,11 @@ describe('OpenAI — AdapterUsageF52', () => {
       })
       const observer = { onEvent: vi.fn() }
       const openai = new OpenAI('gpt-4o', { apiKey: 'test-key' })
-      openai.bindObserver(observer)
 
       // act
-      const result = await openai.invoke(messages)
+      const result = await openai.invoke(messages, {
+        telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+      })
 
       // assert
       expect(getContextWindow).toHaveBeenCalledWith('gpt-4o')
@@ -95,10 +96,10 @@ describe('MockOpenAI — AdapterUsageF52', () => {
         stopReason: 'end',
         usage: { inputTokens: 0, outputTokens: 0 },
       })
-      mockOpenAI.bindObserver(observer)
-
       // act
-      const result = await mockOpenAI.invoke(messages)
+      const result = await mockOpenAI.invoke(messages, {
+        telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+      })
 
       // assert
       expect(result.usage).toEqual({ inputTokens: 0, outputTokens: 0 })
