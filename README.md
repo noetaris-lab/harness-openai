@@ -21,7 +21,7 @@ pnpm add @noetaris/harness @noetaris/harness-types @noetaris/harness-openai-mode
 `@noetaris/harness-openai-models` supplies the context-window lookup table used to
 populate `contextWindowSize` on responses and usage events.
 
-Requires Node.js ≥ 22.
+Requires Node.js ≥ 22 and `@noetaris/harness` 0.7.0 or later (the provider request runs inside `TelemetryContext.within`).
 
 ## Usage
 
@@ -49,10 +49,12 @@ new OpenAI(model: string, options?: OpenAIOptions)
 ```
 
 Implements `LLM` and `ObserverAware`. `OpenAIOptions` accepts `apiKey` and the
-generation parameters `temperature`, `maxTokens`, `topP`, and `seed`.
+generation parameters `temperature`, `maxTokens`, `topP`, and `seed`, and `captureIO` (below).
 
 - **`invoke(messages, options?)`** — translates harness `Message[]` and `Tool[]` to OpenAI format, calls `chat.completions.create()`, and maps the response back to an `LLMResponse` (including `tool_calls` extraction and a required `usage: { inputTokens, outputTokens, contextWindowSize? }` field; `contextWindowSize` is resolved from `@noetaris/harness-openai-models`).
 - **`withTelemetry(telemetry)`** — returns a per-call-scoped view of the adapter (an `LLM`). The harness calls it once per step, and once per branch, and installs the result as `ctx.llm`, so telemetry travels with each call — concurrent fork branches that share one instance are attributed to their own branch, with no shared field to race on. Callers outside `agent.run()` can instead pass `telemetry` on `invoke`'s options. Each `invoke` emits an `"llm.request"` event (`{ modelId, providerName: 'openai', callId }`) before the call and an `"llm.response"` event (`{ tokens: { input, output }, modelId, stopReason, providerName, contextWindowSize?, callId }`) from the response `usage` after it; the two share one `callId` so an observer can pair request with response.
+- **Request scope** — inside `agent.run()`, the provider request (`chat.completions.create()`) runs inside `tc.within('llm.request', { callId })`, the scope of the `"llm.request"` event. With an OTel observer the `chat` span is the active span there, so auto-instrumented HTTP calls nest under it. A provider error propagates unchanged and no `"llm.response"` is emitted.
+- **`captureIO`** (default `false`) — with `true`, `"llm.request"` also carries `messages` and `tools` (the translated OpenAI messages and tools that were sent; `tools` only when you passed some) and `"llm.response"` carries `output`, the `LLMResponse` returned to you. They may contain sensitive data. An OTel observer records them only when its `captureInputs` / `captureOutputs` is on as well — see [Capturing content](https://github.com/noetaris-lab/harness-otel#capturing-content).
 
 ### Image input
 
@@ -89,6 +91,8 @@ const response = await llm.invoke([
 ### `MockOpenAI`
 
 A deterministic test double for use in tests and demos without a real API key.
+
+`new MockOpenAI(responses?, { captureIO })` — with `captureIO: true`, `"llm.request"` carries the `messages` and `tools` passed to `invoke` as given (the mock does no translation) and `"llm.response"` carries the returned response as `output`. Like the adapter, it answers inside `tc.within('llm.request', { callId })`.
 
 ## Related Packages
 
