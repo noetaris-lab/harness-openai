@@ -2,6 +2,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { Message } from '@noetaris/harness-types'
 import { OpenAI } from './openai.js'
 
+// A TelemetryContext `within` with no observer scope: runs fn directly.
+const passthroughWithin = <T>(_type: string, _payload: unknown, fn: () => Promise<T>): Promise<T> => fn()
+
 // minimal stop response used across multiple test cases
 const minimalStopResponse = {
   choices: [{ message: { role: 'assistant', content: 'ok', tool_calls: undefined }, finish_reason: 'stop' }],
@@ -303,7 +306,7 @@ describe('OpenAI', () => {
 
       // act / assert
       await expect(adapter.invoke([{ role: 'user', content: 'hi' }], {
-        telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+        telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', runId: 'r', stepName: 'call' }, within: passthroughWithin },
       })).rejects.toThrow('OpenAI response contained no choices')
       const eventTypes = observer.onEvent.mock.calls.map((c: unknown[]) => c[1])
       expect(eventTypes).not.toContain('llm.response')
@@ -429,7 +432,7 @@ describe('OpenAI', () => {
 
       // act
       await adapter.invoke([{ role: 'user', content: 'hello' }], {
-        telemetry: { observer: { onEvent }, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+        telemetry: { observer: { onEvent }, stepContext: { agentId: 'a', sessionId: 's', runId: 'r', stepName: 'call' }, within: passthroughWithin },
       })
 
       // assert
@@ -452,7 +455,7 @@ describe('OpenAI', () => {
       // act
       await adapter.invoke([{ role: 'user', content: 'hello' }], {
         tools: [{ name: 'search', description: 'search', inputSchema: {} }],
-        telemetry: { observer: mockObserver, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+        telemetry: { observer: mockObserver, stepContext: { agentId: 'a', sessionId: 's', runId: 'r', stepName: 'call' }, within: passthroughWithin },
       })
 
       // assert
@@ -469,7 +472,7 @@ describe('OpenAI', () => {
 
       // act
       await adapter.invoke([{ role: 'user', content: 'hi' }], {
-        telemetry: { observer: mockObserver, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+        telemetry: { observer: mockObserver, stepContext: { agentId: 'a', sessionId: 's', runId: 'r', stepName: 'call' }, within: passthroughWithin },
       })
 
       // assert
@@ -587,7 +590,7 @@ describe('OpenAI', () => {
       // act
       const result = adapter.invoke(
         [{ role: 'user', content: [{ type: 'image', data: 'AAAA', mediaType: 'image/bmp' }] }],
-        { telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } } },
+        { telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', runId: 'r', stepName: 'call' }, within: passthroughWithin } },
       )
 
       // assert

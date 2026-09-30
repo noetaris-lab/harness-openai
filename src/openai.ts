@@ -28,6 +28,13 @@ export interface OpenAIOptions {
    * When absent, the provider default applies (non-deterministic).
    */
   seed?: number
+  /**
+   * Put the prompt (`messages` and `tools`, as sent to the provider) on the `"llm.request"`
+   * event and the normalised response (`output`) on `"llm.response"`. They may contain
+   * sensitive data. An OTel observer also needs `captureInputs` / `captureOutputs` to record
+   * them. Default: `false`.
+   */
+  captureIO?: boolean
 }
 
 type OpenAIToolCall = {
@@ -203,18 +210,28 @@ export class OpenAI implements LLM, ObserverAware {
     const tc = options?.telemetry
     const callId = randomUUID()
 
-    const requestEvent: LLMRequestEvent = { modelId: this.model, providerName: 'openai', callId }
+    const translatedTools = tools !== undefined ? translateTools(tools) : undefined
+    const captureIO = this.options?.captureIO === true
+    const requestEvent: LLMRequestEvent = {
+      modelId: this.model,
+      providerName: 'openai',
+      callId,
+      ...(captureIO ? { messages: translatedMessages } : {}),
+      ...(captureIO && translatedTools !== undefined ? { tools: translatedTools } : {}),
+    }
     tc?.observer.onEvent?.(tc.stepContext, 'llm.request', requestEvent)
 
-    const response = await this.client.chat.completions.create({
+    const request = () => this.client.chat.completions.create({
       model: this.model,
       messages: translatedMessages as OpenAISDK.Chat.Completions.ChatCompletionMessageParam[],
-      ...(tools !== undefined ? { tools: translateTools(tools) as OpenAISDK.Chat.Completions.ChatCompletionTool[] } : {}),
+      ...(translatedTools !== undefined ? { tools: translatedTools as OpenAISDK.Chat.Completions.ChatCompletionTool[] } : {}),
       ...(this.options?.temperature !== undefined ? { temperature: this.options.temperature } : {}),
       ...(this.options?.maxTokens !== undefined ? { max_tokens: this.options.maxTokens } : {}),
       ...(this.options?.topP !== undefined ? { top_p: this.options.topP } : {}),
       ...(this.options?.seed !== undefined ? { seed: this.options.seed } : {}),
     })
+    // The provider call runs inside the chat span's scope, so HTTP instrumentation nests under it.
+    const response = tc !== undefined ? await tc.within('llm.request', { callId }, request) : await request()
 
     if (response.choices.length === 0) {
       throw new Error('OpenAI response contained no choices')
@@ -269,6 +286,7 @@ export class OpenAI implements LLM, ObserverAware {
       providerName: 'openai',
       callId,
       ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
+      ...(captureIO ? { output: result } : {}),
     }
     tc?.observer.onEvent?.(tc.stepContext, 'llm.response', event)
 

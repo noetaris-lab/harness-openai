@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { OpenAI } from './openai.js'
 import { MockOpenAI } from './mock-openai.js'
+import type { Observer, TelemetryContext } from '@noetaris/harness'
 
 const stopResponse = {
   choices: [{ message: { role: 'assistant', content: 'ok', tool_calls: undefined }, finish_reason: 'stop' }],
@@ -18,15 +19,50 @@ beforeEach(() => {
   mockCreate.mockResolvedValue(stopResponse)
 })
 
-const stepCtx = { agentId: 'a1', sessionId: 's1', stepName: 'callModel' }
+const stepCtx = { agentId: 'a1', sessionId: 's1', runId: 'r1', stepName: 'callModel' }
 type Call = [unknown, string, Record<string, unknown>]
+
+type Within = TelemetryContext['within']
+const passthrough: Within = (_type, _payload, fn) => fn()
+
+// A TelemetryContext for this step, as core builds it: observer, stepContext and a within scope.
+function telemetryFor(observer: Observer, within: Within = passthrough): TelemetryContext {
+  return { observer, stepContext: stepCtx, within }
+}
+
+// A within that logs its entry/exit into `log` and records each call and the value fn resolved.
+function recordingWithin(log: string[]) {
+  const calls: Array<{ type: string; payload: unknown; result?: unknown }> = []
+  const within: Within = async (type, payload, fn) => {
+    const call: { type: string; payload: unknown; result?: unknown } = { type, payload }
+    calls.push(call)
+    log.push('within>')
+    try {
+      const result = await fn()
+      call.result = result
+      return result
+    } finally {
+      log.push('<within')
+    }
+  }
+  return { within, calls }
+}
+
+// An observer that logs event names into `log` and keeps each payload.
+function recordingObserver(log: string[]) {
+  const events: Array<{ type: string; payload: Record<string, unknown> }> = []
+  const observer: Observer = {
+    onEvent: (_ctx, type, payload) => { log.push(type); events.push({ type, payload: payload as Record<string, unknown> }) },
+  }
+  return { observer, events, request: () => events.find(e => e.type === 'llm.request')!.payload, response: () => events.find(e => e.type === 'llm.response')!.payload }
+}
 
 describe('OpenAI — per-call telemetry (RA)', () => {
   it('emits llm.request then llm.response on telemetry.stepContext, sharing one callId', async () => {
     const onEvent = vi.fn()
     const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
 
-    await llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: { observer: { onEvent }, stepContext: stepCtx } })
+    await llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor({ onEvent }) })
 
     const calls = onEvent.mock.calls as Call[]
     expect(calls.map(c => c[1])).toEqual(['llm.request', 'llm.response'])
@@ -42,7 +78,7 @@ describe('OpenAI — per-call telemetry (RA)', () => {
   it('mints a distinct callId per invoke', async () => {
     const onEvent = vi.fn()
     const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
-    const telemetry = { observer: { onEvent }, stepContext: stepCtx }
+    const telemetry = telemetryFor({ onEvent })
 
     await llm.invoke([{ role: 'user', content: 'a' }], { telemetry })
     await llm.invoke([{ role: 'user', content: 'b' }], { telemetry })
@@ -56,7 +92,7 @@ describe('OpenAI — per-call telemetry (RA)', () => {
     const onEvent = vi.fn()
     const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
 
-    await llm.withTelemetry({ observer: { onEvent }, stepContext: stepCtx }).invoke([{ role: 'user', content: 'hi' }])
+    await llm.withTelemetry(telemetryFor({ onEvent })).invoke([{ role: 'user', content: 'hi' }])
 
     const calls = onEvent.mock.calls as Call[]
     expect(calls.map(c => c[1])).toEqual(['llm.request', 'llm.response'])
@@ -74,7 +110,7 @@ describe('OpenAI — per-call telemetry (RA)', () => {
     const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
 
     await expect(
-      llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: { observer: { onEvent }, stepContext: stepCtx } }),
+      llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor({ onEvent }) }),
     ).rejects.toThrow('AuthErr')
 
     expect((onEvent.mock.calls as Call[]).map(c => c[1])).not.toContain('llm.response')
@@ -83,7 +119,7 @@ describe('OpenAI — per-call telemetry (RA)', () => {
   it('does not throw when telemetry.observer has no onEvent', async () => {
     const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
     await expect(
-      llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: { observer: {}, stepContext: stepCtx } }),
+      llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor({}) }),
     ).resolves.toBeDefined()
   })
 })
@@ -93,7 +129,7 @@ describe('MockOpenAI — per-call telemetry (MK, emits both events)', () => {
     const onEvent = vi.fn()
     const mock = new MockOpenAI({ text: 'x', toolCalls: [], stopReason: 'end', usage: { inputTokens: 0, outputTokens: 0 } })
 
-    await mock.invoke([{ role: 'user', content: 'hi' }], { telemetry: { observer: { onEvent }, stepContext: stepCtx } })
+    await mock.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor({ onEvent }) })
 
     const calls = onEvent.mock.calls as Call[]
     expect(calls.map(c => c[1])).toEqual(['llm.request', 'llm.response'])
@@ -112,7 +148,7 @@ describe('MockOpenAI — per-call telemetry (MK, emits both events)', () => {
     const onEvent = vi.fn()
     const mock = new MockOpenAI({ text: 'x', toolCalls: [], stopReason: 'end', usage: { inputTokens: 0, outputTokens: 0 } })
 
-    await mock.withTelemetry({ observer: { onEvent }, stepContext: stepCtx }).invoke([{ role: 'user', content: 'hi' }])
+    await mock.withTelemetry(telemetryFor({ onEvent })).invoke([{ role: 'user', content: 'hi' }])
 
     const calls = onEvent.mock.calls as Call[]
     expect(calls.map(c => c[1])).toEqual(['llm.request', 'llm.response'])
@@ -122,7 +158,113 @@ describe('MockOpenAI — per-call telemetry (MK, emits both events)', () => {
   it('does not throw when telemetry.observer has no onEvent', async () => {
     const mock = new MockOpenAI({ text: 'x', toolCalls: [], stopReason: 'end', usage: { inputTokens: 0, outputTokens: 0 } })
     await expect(
-      mock.invoke([{ role: 'user', content: 'hi' }], { telemetry: { observer: {}, stepContext: stepCtx } }),
+      mock.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor({}) }),
     ).resolves.toBeDefined()
+  })
+})
+
+const tools = [{ name: 'search', description: 'search the web', inputSchema: { type: 'object' } }]
+const mockResponse = { text: 'x', toolCalls: [], stopReason: 'end' as const, usage: { inputTokens: 0, outputTokens: 0 } }
+
+describe('OpenAI — llm.request scope and captureIO', () => {
+  it('runs the provider request inside within for the llm.request callId', async () => {
+    const log: string[] = []
+    mockCreate.mockImplementation(async () => { log.push('provider'); return stopResponse })
+    const { within, calls } = recordingWithin(log)
+    const rec = recordingObserver(log)
+    const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
+
+    await llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer, within) })
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.type).toBe('llm.request')
+    expect(calls[0]!.payload).toEqual({ callId: rec.request().callId })
+    expect(rec.response().callId).toBe(rec.request().callId)
+    expect(log).toEqual(['llm.request', 'within>', 'provider', '<within', 'llm.response'])
+  })
+
+  it('propagates a provider error through the scope unchanged', async () => {
+    const failure = new Error('AuthErr')
+    mockCreate.mockRejectedValue(failure)
+    const { within, calls } = recordingWithin([])
+    const rec = recordingObserver([])
+    const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
+
+    await expect(llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer, within) })).rejects.toBe(failure)
+
+    expect(calls).toHaveLength(1)
+    expect(rec.events.map(e => e.type)).toEqual(['llm.request'])
+  })
+
+  it('omits content without captureIO', async () => {
+    const rec = recordingObserver([])
+    const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
+
+    await llm.invoke([{ role: 'user', content: 'hi' }], { tools, telemetry: telemetryFor(rec.observer) })
+
+    expect('messages' in rec.request()).toBe(false)
+    expect('tools' in rec.request()).toBe(false)
+    expect('output' in rec.response()).toBe(false)
+  })
+
+  it('puts the sent messages and tools and the returned response on events with captureIO', async () => {
+    const rec = recordingObserver([])
+    const llm = new OpenAI('gpt-4o', { apiKey: 'k', captureIO: true })
+
+    const result = await llm.invoke([{ role: 'user', content: 'hi' }], { tools, telemetry: telemetryFor(rec.observer) })
+
+    expect(rec.request().messages).toBe((mockCreate.mock.calls[0]![0] as { messages: unknown }).messages)
+    expect(rec.request().tools).toBe((mockCreate.mock.calls[0]![0] as { tools: unknown }).tools)
+    expect(rec.response().output).toBe(result)
+  })
+
+  it('omits tools with captureIO when none are given', async () => {
+    const rec = recordingObserver([])
+    const llm = new OpenAI('gpt-4o', { apiKey: 'k', captureIO: true })
+
+    await llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer) })
+
+    expect('messages' in rec.request()).toBe(true)
+    expect('tools' in rec.request()).toBe(false)
+  })
+})
+
+describe('MockOpenAI — llm.request scope and captureIO', () => {
+  it('runs the dequeue inside within for the llm.request callId', async () => {
+    const { within, calls } = recordingWithin([])
+    const rec = recordingObserver([])
+    const mock = new MockOpenAI(mockResponse)
+
+    await mock.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer, within) })
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.type).toBe('llm.request')
+    expect(calls[0]!.payload).toEqual({ callId: rec.request().callId })
+    expect(calls[0]!.result).toBe(mockResponse)
+  })
+
+  it('honours captureIO', async () => {
+    const messages = [{ role: 'user' as const, content: 'hi' }]
+    const on = recordingObserver([])
+    const off = recordingObserver([])
+
+    const result = await new MockOpenAI(mockResponse, { captureIO: true }).invoke(messages, { tools, telemetry: telemetryFor(on.observer) })
+    await new MockOpenAI(mockResponse).invoke(messages, { tools, telemetry: telemetryFor(off.observer) })
+
+    expect(on.request().messages).toBe(messages)
+    expect(on.request().tools).toBe(tools)
+    expect(on.response().output).toBe(result)
+    expect('messages' in off.request()).toBe(false)
+    expect('tools' in off.request()).toBe(false)
+    expect('output' in off.response()).toBe(false)
+  })
+
+  it('omits tools with captureIO when none are given', async () => {
+    const rec = recordingObserver([])
+
+    await new MockOpenAI(mockResponse, { captureIO: true }).invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer) })
+
+    expect('messages' in rec.request()).toBe(true)
+    expect('tools' in rec.request()).toBe(false)
   })
 })

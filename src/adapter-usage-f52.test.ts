@@ -19,6 +19,9 @@ import { OpenAI } from './openai.js'
 import { MockOpenAI } from './mock-openai.js'
 import { getContextWindow } from '@noetaris/harness-openai-models'
 
+// A TelemetryContext `within` with no observer scope: runs fn directly.
+const passthroughWithin = <T>(_type: string, _payload: unknown, fn: () => Promise<T>): Promise<T> => fn()
+
 const messages: Message[] = [{ role: 'user', content: 'Hello' }]
 
 const minimalStopResponse = {
@@ -48,7 +51,7 @@ describe('OpenAI — AdapterUsageF52', () => {
 
       // act
       const result = await openai.invoke(messages, {
-        telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+        telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', runId: 'r', stepName: 'call' }, within: passthroughWithin },
       })
 
       // assert
@@ -98,7 +101,7 @@ describe('MockOpenAI — AdapterUsageF52', () => {
       })
       // act
       const result = await mockOpenAI.invoke(messages, {
-        telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', stepName: 'call' } },
+        telemetry: { observer, stepContext: { agentId: 'a', sessionId: 's', runId: 'r', stepName: 'call' }, within: passthroughWithin },
       })
 
       // assert
