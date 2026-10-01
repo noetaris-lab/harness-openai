@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { OpenAI } from './openai.js'
-import { MockOpenAI } from './mock-openai.js'
+import { MockOpenAI, MockOpenAIEmptyQueueError } from './mock-openai.js'
 import type { Observer, TelemetryContext } from '@noetaris/harness'
 
 const stopResponse = {
@@ -183,7 +183,7 @@ describe('OpenAI — llm.request scope and captureIO', () => {
     expect(log).toEqual(['llm.request', 'within>', 'provider', '<within', 'llm.response'])
   })
 
-  it('propagates a provider error through the scope unchanged', async () => {
+  it('emits llm.error and propagates a provider error through the scope unchanged', async () => {
     const failure = new Error('AuthErr')
     mockCreate.mockRejectedValue(failure)
     const { within, calls } = recordingWithin([])
@@ -193,7 +193,8 @@ describe('OpenAI — llm.request scope and captureIO', () => {
     await expect(llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer, within) })).rejects.toBe(failure)
 
     expect(calls).toHaveLength(1)
-    expect(rec.events.map(e => e.type)).toEqual(['llm.request'])
+    expect(rec.events.map(e => e.type)).toEqual(['llm.request', 'llm.error'])
+    expect(rec.events[1]!.payload).toEqual({ callId: rec.request().callId, modelId: 'gpt-4o', providerName: 'openai', error: failure })
   })
 
   it('omits content without captureIO', async () => {
@@ -207,14 +208,15 @@ describe('OpenAI — llm.request scope and captureIO', () => {
     expect('output' in rec.response()).toBe(false)
   })
 
-  it('puts the sent messages and tools and the returned response on events with captureIO', async () => {
+  it('puts the invoke messages and tools and the returned response on events with captureIO', async () => {
     const rec = recordingObserver([])
     const llm = new OpenAI('gpt-4o', { apiKey: 'k', captureIO: true })
+    const messages = [{ role: 'user' as const, content: 'hi' }]
 
-    const result = await llm.invoke([{ role: 'user', content: 'hi' }], { tools, telemetry: telemetryFor(rec.observer) })
+    const result = await llm.invoke(messages, { tools, telemetry: telemetryFor(rec.observer) })
 
-    expect(rec.request().messages).toBe((mockCreate.mock.calls[0]![0] as { messages: unknown }).messages)
-    expect(rec.request().tools).toBe((mockCreate.mock.calls[0]![0] as { tools: unknown }).tools)
+    expect(rec.request().messages).toBe(messages)
+    expect(rec.request().tools).toBe(tools)
     expect(rec.response().output).toBe(result)
   })
 
@@ -266,5 +268,38 @@ describe('MockOpenAI — llm.request scope and captureIO', () => {
 
     expect('messages' in rec.request()).toBe(true)
     expect('tools' in rec.request()).toBe(false)
+  })
+})
+
+describe('OpenAI — llm.error', () => {
+  it('emits llm.error when the response has no choices', async () => {
+    mockCreate.mockResolvedValue({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 0 } })
+    const rec = recordingObserver([])
+    const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
+
+    const error = await llm.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer) }).catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(Error)
+    expect(rec.events.map(e => e.type)).toEqual(['llm.request', 'llm.error'])
+    expect(rec.events[1]!.payload).toEqual({ callId: rec.request().callId, modelId: 'gpt-4o', providerName: 'openai', error })
+  })
+
+  it('rejects with the provider error unchanged without telemetry', async () => {
+    const failure = new Error('AuthErr')
+    mockCreate.mockRejectedValue(failure)
+    const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
+
+    await expect(llm.invoke([{ role: 'user', content: 'hi' }])).rejects.toBe(failure)
+  })
+
+  it('MockOpenAI emits llm.error when its queue is empty', async () => {
+    const rec = recordingObserver([])
+    const mock = new MockOpenAI()
+
+    const error = await mock.invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer) }).catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(MockOpenAIEmptyQueueError)
+    expect(rec.events.map(e => e.type)).toEqual(['llm.request', 'llm.error'])
+    expect(rec.events[1]!.payload).toEqual({ callId: rec.request().callId, modelId: 'mock', providerName: 'mock', error })
   })
 })

@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import type { LLM, Message, ContentBlock, Tool, ToolCall, LLMResponse, LLMUsageEvent, LLMRequestEvent } from '@noetaris/harness-types'
+import type { LLM, Message, ContentBlock, Tool, ToolCall, LLMResponse, LLMUsageEvent, LLMRequestEvent, LLMErrorEvent } from '@noetaris/harness-types'
 import type { ObserverAware, TelemetryContext } from '@noetaris/harness'
 import OpenAISDK from 'openai'
 import { getContextWindow } from '@noetaris/harness-openai-models'
+
+const PROVIDER_NAME = 'openai'
 
 /** Options for {@link OpenAI}. */
 export interface OpenAIOptions {
@@ -29,10 +31,10 @@ export interface OpenAIOptions {
    */
   seed?: number
   /**
-   * Put the prompt (`messages` and `tools`, as sent to the provider) on the `"llm.request"`
-   * event and the normalised response (`output`) on `"llm.response"`. They may contain
-   * sensitive data. An OTel observer also needs `captureInputs` / `captureOutputs` to record
-   * them. Default: `false`.
+   * Put the prompt (the `messages` and `tools` passed to `invoke`, not the translated
+   * provider payload) on the `"llm.request"` event and the normalised response (`output`)
+   * on `"llm.response"`. They may contain sensitive data. An OTel observer also needs
+   * `captureInputs` / `captureOutputs` to record them. Default: `false`.
    */
   captureIO?: boolean
 }
@@ -177,7 +179,8 @@ function normalizeResponse(response: { choices: Array<{ message: { content: stri
  * {@link LLM} adapter for the OpenAI Chat Completions API.
  *
  * Implements {@link ObserverAware} — emits an `'llm.response'` event with an
- * `LLMUsageEvent` payload after each successful invocation.
+ * `LLMUsageEvent` payload after each successful invocation, or an `'llm.error'` event
+ * with an `LLMErrorEvent` payload when the call throws after `'llm.request'`.
  *
  * @example
  * ```ts
@@ -214,79 +217,87 @@ export class OpenAI implements LLM, ObserverAware {
     const captureIO = this.options?.captureIO === true
     const requestEvent: LLMRequestEvent = {
       modelId: this.model,
-      providerName: 'openai',
+      providerName: PROVIDER_NAME,
       callId,
-      ...(captureIO ? { messages: translatedMessages } : {}),
-      ...(captureIO && translatedTools !== undefined ? { tools: translatedTools } : {}),
+      ...(captureIO ? { messages } : {}),
+      ...(captureIO && tools !== undefined ? { tools } : {}),
     }
     tc?.observer.onEvent?.(tc.stepContext, 'llm.request', requestEvent)
 
-    const request = () => this.client.chat.completions.create({
-      model: this.model,
-      messages: translatedMessages as OpenAISDK.Chat.Completions.ChatCompletionMessageParam[],
-      ...(translatedTools !== undefined ? { tools: translatedTools as OpenAISDK.Chat.Completions.ChatCompletionTool[] } : {}),
-      ...(this.options?.temperature !== undefined ? { temperature: this.options.temperature } : {}),
-      ...(this.options?.maxTokens !== undefined ? { max_tokens: this.options.maxTokens } : {}),
-      ...(this.options?.topP !== undefined ? { top_p: this.options.topP } : {}),
-      ...(this.options?.seed !== undefined ? { seed: this.options.seed } : {}),
-    })
-    // The provider call runs inside the chat span's scope, so HTTP instrumentation nests under it.
-    const response = tc !== undefined ? await tc.within('llm.request', { callId }, request) : await request()
+    let result: LLMResponse
+    let event: LLMUsageEvent
+    try {
+      const request = () => this.client.chat.completions.create({
+        model: this.model,
+        messages: translatedMessages as OpenAISDK.Chat.Completions.ChatCompletionMessageParam[],
+        ...(translatedTools !== undefined ? { tools: translatedTools as OpenAISDK.Chat.Completions.ChatCompletionTool[] } : {}),
+        ...(this.options?.temperature !== undefined ? { temperature: this.options.temperature } : {}),
+        ...(this.options?.maxTokens !== undefined ? { max_tokens: this.options.maxTokens } : {}),
+        ...(this.options?.topP !== undefined ? { top_p: this.options.topP } : {}),
+        ...(this.options?.seed !== undefined ? { seed: this.options.seed } : {}),
+      })
+      // The provider call runs inside the chat span's scope, so HTTP instrumentation nests under it.
+      const response = tc !== undefined ? await tc.within('llm.request', { callId }, request) : await request()
 
-    if (response.choices.length === 0) {
-      throw new Error('OpenAI response contained no choices')
-    }
-
-    // noUncheckedIndexedAccess: we guard above so this is safe
-    const firstChoice = response.choices[0] as NonNullable<typeof response.choices[0]>
-
-    const rawToolCalls = firstChoice.message.tool_calls
-    const toolCallsForNormalize: OpenAIToolCall[] | undefined = rawToolCalls?.map((tc) => {
-      // as: SDK union type includes ChatCompletionMessageCustomToolCall which omits .function;
-      // all practical tool calls from chat.completions have .function populated
-      const sdkTc = tc as { id: string; function: { name: string; arguments: string } }
-      return {
-        id: sdkTc.id,
-        type: 'function' as const,
-        function: { name: sdkTc.function.name, arguments: sdkTc.function.arguments },
+      if (response.choices.length === 0) {
+        throw new Error('OpenAI response contained no choices')
       }
-    })
 
-    const normalized = normalizeResponse({
-      choices: [{
-        message: {
-          content: firstChoice.message.content,
-          ...(toolCallsForNormalize !== undefined ? { tool_calls: toolCallsForNormalize } : {}),
+      // noUncheckedIndexedAccess: we guard above so this is safe
+      const firstChoice = response.choices[0] as NonNullable<typeof response.choices[0]>
+
+      const rawToolCalls = firstChoice.message.tool_calls
+      const toolCallsForNormalize: OpenAIToolCall[] | undefined = rawToolCalls?.map((tc) => {
+        // as: SDK union type includes ChatCompletionMessageCustomToolCall which omits .function;
+        // all practical tool calls from chat.completions have .function populated
+        const sdkTc = tc as { id: string; function: { name: string; arguments: string } }
+        return {
+          id: sdkTc.id,
+          type: 'function' as const,
+          function: { name: sdkTc.function.name, arguments: sdkTc.function.arguments },
+        }
+      })
+
+      const normalized = normalizeResponse({
+        choices: [{
+          message: {
+            content: firstChoice.message.content,
+            ...(toolCallsForNormalize !== undefined ? { tool_calls: toolCallsForNormalize } : {}),
+          },
+          finish_reason: firstChoice.finish_reason ?? 'stop',
+        }],
+        usage: {
+          prompt_tokens: response.usage?.prompt_tokens ?? 0,
+          completion_tokens: response.usage?.completion_tokens ?? 0,
         },
-        finish_reason: firstChoice.finish_reason ?? 'stop',
-      }],
-      usage: {
-        prompt_tokens: response.usage?.prompt_tokens ?? 0,
-        completion_tokens: response.usage?.completion_tokens ?? 0,
-      },
-    })
+      })
 
-    const contextWindowSize = getContextWindow(this.model)
-    const inputTokens = response.usage?.prompt_tokens ?? 0
-    const outputTokens = response.usage?.completion_tokens ?? 0
+      const contextWindowSize = getContextWindow(this.model)
+      const inputTokens = response.usage?.prompt_tokens ?? 0
+      const outputTokens = response.usage?.completion_tokens ?? 0
 
-    const result: LLMResponse = {
-      ...normalized,
-      usage: {
-        inputTokens,
-        outputTokens,
+      result = {
+        ...normalized,
+        usage: {
+          inputTokens,
+          outputTokens,
+          ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
+        },
+      }
+
+      event = {
+        tokens:     { input: inputTokens, output: outputTokens },
+        modelId:    this.model,
+        stopReason: result.stopReason,
+        providerName: PROVIDER_NAME,
+        callId,
         ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
-      },
-    }
-
-    const event: LLMUsageEvent = {
-      tokens:     { input: inputTokens, output: outputTokens },
-      modelId:    this.model,
-      stopReason: result.stopReason,
-      providerName: 'openai',
-      callId,
-      ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
-      ...(captureIO ? { output: result } : {}),
+        ...(captureIO ? { output: result } : {}),
+      }
+    } catch (error) {
+      const errorEvent: LLMErrorEvent = { callId, modelId: requestEvent.modelId, providerName: PROVIDER_NAME, error }
+      tc?.observer.onEvent?.(tc.stepContext, 'llm.error', errorEvent)
+      throw error
     }
     tc?.observer.onEvent?.(tc.stepContext, 'llm.response', event)
 
