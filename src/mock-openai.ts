@@ -1,6 +1,7 @@
-import type { LLM, Message, Tool, LLMResponse, LLMUsageEvent, LLMRequestEvent, LLMErrorEvent } from '@noetaris/harness-types'
+import type { LLM, Message, LLMResponse, LLMUsageEvent, LLMRequestEvent, LLMErrorEvent, InvokeOptions } from '@noetaris/harness-types'
 import { randomUUID } from 'node:crypto'
 import type { ObserverAware, TelemetryContext } from '@noetaris/harness'
+import { eventTokens } from './usage.js'
 
 const PROVIDER_NAME = 'mock'
 
@@ -15,17 +16,46 @@ export class MockOpenAIEmptyQueueError extends Error {
 /** Options for {@link MockOpenAI}. */
 export interface MockOpenAIOptions {
   /**
-   * Put the `messages` and `tools` passed to `invoke` on `"llm.request"` and the returned
+   * Put the `messages`, `tools` and `system` passed to `invoke` on `"llm.request"` and the returned
    * response (`output`) on `"llm.response"`, as the real adapter's `captureIO` does. Default: `false`.
    */
   captureIO?: boolean
+  /**
+   * Wait this many milliseconds before answering, inside the same scope as the real provider call.
+   * The wait listens to the call's `signal`: an abort ends it at once. Default: no wait.
+   */
+  latencyMs?: number
+}
+
+// Resolves after ms; rejects with the signal's reason as soon as it aborts. Leaves no timer or listener behind.
+function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 /**
  * In-memory test double for {@link OpenAI}.
  *
  * Same queue-and-sticky-last behaviour as {@link MockClaude}.
- * `lastMessages` is populated after each `invoke()` call.
+ * `lastMessages` and `lastOptions` are set at the start of each `invoke()` call, even one that
+ * then fails, allowing assertions on what a step passed to the adapter (e.g. that it forwarded
+ * `ctx.signal`).
+ *
+ * `"llm.response"` reports the `usage` of the response it returns as its `tokens`. An abort of the
+ * call's `signal` behaves as in the real adapter: `invoke()` rejects with `signal.reason`.
  *
  * @example
  * ```ts
@@ -35,9 +65,12 @@ export interface MockOpenAIOptions {
 export class MockOpenAI implements LLM, ObserverAware {
   /** The message list from the most recent `invoke()` call. */
   lastMessages: Message[] = []
+  /** The options of the most recent `invoke()` call (`tools`, `signal`, `system`), without `telemetry`. */
+  lastOptions: InvokeOptions = {}
 
   private queue: LLMResponse[] = []
   private readonly captureIO: boolean
+  private readonly latencyMs: number
 
   /**
    * @param responses - One or more responses to queue up front.
@@ -45,6 +78,7 @@ export class MockOpenAI implements LLM, ObserverAware {
    */
   constructor(responses?: LLMResponse | LLMResponse[], options?: MockOpenAIOptions) {
     this.captureIO = options?.captureIO === true
+    this.latencyMs = options?.latencyMs ?? 0
     if (responses !== undefined) {
       this.enqueue(responses)
     }
@@ -60,9 +94,13 @@ export class MockOpenAI implements LLM, ObserverAware {
     return { invoke: (messages, options) => this.invoke(messages, { ...options, telemetry: tc }) }
   }
 
-  async invoke(messages: Message[], options?: { tools?: Tool[]; telemetry?: TelemetryContext }): Promise<LLMResponse> {
-    const tc = options?.telemetry
-    const tools = options?.tools
+  async invoke(messages: Message[], options?: InvokeOptions & { telemetry?: TelemetryContext }): Promise<LLMResponse> {
+    const { telemetry: tc, ...callOptions } = options ?? {}
+    this.lastMessages = messages
+    this.lastOptions = callOptions
+    const { tools, signal, system } = callOptions
+    signal?.throwIfAborted()
+
     const callId = randomUUID()
     const requestEvent: LLMRequestEvent = {
       modelId: 'mock',
@@ -70,6 +108,7 @@ export class MockOpenAI implements LLM, ObserverAware {
       callId,
       ...(this.captureIO ? { messages } : {}),
       ...(this.captureIO && tools !== undefined ? { tools } : {}),
+      ...(this.captureIO && system !== undefined ? { system } : {}),
     }
     tc?.observer.onEvent?.(tc.stepContext, 'llm.request', requestEvent)
 
@@ -78,6 +117,9 @@ export class MockOpenAI implements LLM, ObserverAware {
     try {
       // Answer inside the same scope a real adapter gives its provider call.
       const respond = async (): Promise<LLMResponse> => {
+        if (this.latencyMs > 0) {
+          await wait(this.latencyMs, signal)
+        }
         if (this.queue.length === 0) {
           throw new MockOpenAIEmptyQueueError()
         }
@@ -88,17 +130,16 @@ export class MockOpenAI implements LLM, ObserverAware {
       }
       response = tc !== undefined ? await tc.within('llm.request', { callId }, respond) : await respond()
 
-      this.lastMessages = messages
-
       event = {
-        tokens:     { input: 0, output: 0 },
+        tokens:     eventTokens(response.usage),
         modelId:    'mock',
         stopReason: response.stopReason,
         providerName: PROVIDER_NAME,
         callId,
         ...(this.captureIO ? { output: response } : {}),
       }
-    } catch (error) {
+    } catch (caught) {
+      const error = signal?.aborted === true ? signal.reason : caught
       const errorEvent: LLMErrorEvent = { callId, modelId: requestEvent.modelId, providerName: PROVIDER_NAME, error }
       tc?.observer.onEvent?.(tc.stepContext, 'llm.error', errorEvent)
       throw error

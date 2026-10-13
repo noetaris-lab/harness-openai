@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import type { LLM, Message, ContentBlock, Tool, ToolCall, LLMResponse, LLMUsageEvent, LLMRequestEvent, LLMErrorEvent } from '@noetaris/harness-types'
+import type { LLM, Message, ContentBlock, TextBlock, Tool, ToolCall, LLMResponse, LLMUsageEvent, LLMRequestEvent, LLMErrorEvent, InvokeOptions } from '@noetaris/harness-types'
 import type { ObserverAware, TelemetryContext } from '@noetaris/harness'
 import OpenAISDK from 'openai'
 import { getContextWindow } from '@noetaris/harness-openai-models'
+import { eventTokens } from './usage.js'
 
 const PROVIDER_NAME = 'openai'
 
@@ -34,7 +35,8 @@ export interface OpenAIOptions {
    * Put the prompt (the `messages` and `tools` passed to `invoke`, not the translated
    * provider payload) on the `"llm.request"` event and the normalised response (`output`)
    * on `"llm.response"`. They may contain sensitive data. An OTel observer also needs
-   * `captureInputs` / `captureOutputs` to record them. Default: `false`.
+   * `captureInputs` / `captureOutputs` to record them. The `system` option is put there too.
+   * Default: `false`.
    */
   captureIO?: boolean
 }
@@ -59,8 +61,10 @@ type OpenAITool = {
 
 const SUPPORTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const
 
+type OpenAITextPart = { type: 'text'; text: string }
+
 type OpenAIUserContentPart =
-  | { type: 'text'; text: string }
+  | OpenAITextPart
   | { type: 'image_url'; image_url: { url: string } }
 
 type OpenAIUserMessage = {
@@ -80,11 +84,22 @@ type OpenAIToolMessage = {
   content: string
 }
 
-type OpenAIMessage = OpenAIUserMessage | OpenAIAssistantMessage | OpenAIToolMessage
+// OpenAI's guidance: with o1 models and newer, developer messages replace system messages.
+type OpenAIDeveloperMessage = {
+  role: 'developer'
+  content: string | OpenAITextPart[]
+}
+
+type OpenAIMessage = OpenAIDeveloperMessage | OpenAIUserMessage | OpenAIAssistantMessage | OpenAIToolMessage
 
 function isSupportedImageType(mediaType: string): boolean {
   // as: includes() on a readonly tuple of literals only accepts those literals; mediaType is any string
   return (SUPPORTED_IMAGE_TYPES as readonly string[]).includes(mediaType)
+}
+
+// cachePoint is not sent: OpenAI caches prompt prefixes on its own
+function translateTextBlock(block: TextBlock): OpenAITextPart {
+  return { type: 'text', text: block.text }
 }
 
 // string in, string out; a block array maps to a new array of OpenAI content parts
@@ -92,7 +107,7 @@ function translateUserContent(content: string | ContentBlock[]): string | OpenAI
   if (typeof content === 'string') return content
 
   return content.map((block): OpenAIUserContentPart => {
-    if (block.type === 'text') return { type: 'text', text: block.text }
+    if (block.type === 'text') return translateTextBlock(block)
 
     if (!isSupportedImageType(block.mediaType)) {
       throw new Error(
@@ -101,6 +116,10 @@ function translateUserContent(content: string | ContentBlock[]): string | OpenAI
     }
     return { type: 'image_url', image_url: { url: `data:${block.mediaType};base64,${block.data}` } }
   })
+}
+
+function translateSystem(system: string | TextBlock[]): OpenAIDeveloperMessage {
+  return { role: 'developer', content: typeof system === 'string' ? system : system.map(translateTextBlock) }
 }
 
 function translateMessages(messages: Message[]): OpenAIMessage[] {
@@ -207,8 +226,16 @@ export class OpenAI implements LLM, ObserverAware {
     return { invoke: (messages, options) => this.invoke(messages, { ...options, telemetry: tc }) }
   }
 
-  async invoke(messages: Message[], options?: { tools?: Tool[]; telemetry?: TelemetryContext }): Promise<LLMResponse> {
-    const translatedMessages = translateMessages(messages)
+  async invoke(messages: Message[], options?: InvokeOptions & { telemetry?: TelemetryContext }): Promise<LLMResponse> {
+    const signal = options?.signal
+    // Nothing is awaited before "llm.request", so this one check covers every abort before it.
+    signal?.throwIfAborted()
+
+    const system = options?.system
+    const translatedMessages = [
+      ...(system !== undefined ? [translateSystem(system)] : []),
+      ...translateMessages(messages),
+    ]
     const tools = options?.tools
     const tc = options?.telemetry
     const callId = randomUUID()
@@ -221,13 +248,14 @@ export class OpenAI implements LLM, ObserverAware {
       callId,
       ...(captureIO ? { messages } : {}),
       ...(captureIO && tools !== undefined ? { tools } : {}),
+      ...(captureIO && system !== undefined ? { system } : {}),
     }
     tc?.observer.onEvent?.(tc.stepContext, 'llm.request', requestEvent)
 
     let result: LLMResponse
     let event: LLMUsageEvent
     try {
-      const request = () => this.client.chat.completions.create({
+      const params = {
         model: this.model,
         messages: translatedMessages as OpenAISDK.Chat.Completions.ChatCompletionMessageParam[],
         ...(translatedTools !== undefined ? { tools: translatedTools as OpenAISDK.Chat.Completions.ChatCompletionTool[] } : {}),
@@ -235,7 +263,10 @@ export class OpenAI implements LLM, ObserverAware {
         ...(this.options?.maxTokens !== undefined ? { max_tokens: this.options.maxTokens } : {}),
         ...(this.options?.topP !== undefined ? { top_p: this.options.topP } : {}),
         ...(this.options?.seed !== undefined ? { seed: this.options.seed } : {}),
-      })
+      }
+      const request = () => signal !== undefined
+        ? this.client.chat.completions.create(params, { signal })
+        : this.client.chat.completions.create(params)
       // The provider call runs inside the chat span's scope, so HTTP instrumentation nests under it.
       const response = tc !== undefined ? await tc.within('llm.request', { callId }, request) : await request()
 
@@ -273,20 +304,24 @@ export class OpenAI implements LLM, ObserverAware {
       })
 
       const contextWindowSize = getContextWindow(this.model)
-      const inputTokens = response.usage?.prompt_tokens ?? 0
-      const outputTokens = response.usage?.completion_tokens ?? 0
+      // prompt_tokens is already the total; the cache counts are parts of it.
+      const details = response.usage?.prompt_tokens_details
+      const cacheWriteTokens = details?.cache_write_tokens
 
       result = {
         ...normalized,
         usage: {
-          inputTokens,
-          outputTokens,
+          inputTokens: response.usage?.prompt_tokens ?? 0,
+          outputTokens: response.usage?.completion_tokens ?? 0,
+          cacheReadTokens: details?.cached_tokens ?? 0,
+          // absent when OpenAI does not report writes: unknown, not 0
+          ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
           ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
         },
       }
 
       event = {
-        tokens:     { input: inputTokens, output: outputTokens },
+        tokens:     eventTokens(result.usage),
         modelId:    this.model,
         stopReason: result.stopReason,
         providerName: PROVIDER_NAME,
@@ -294,7 +329,9 @@ export class OpenAI implements LLM, ObserverAware {
         ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
         ...(captureIO ? { output: result } : {}),
       }
-    } catch (error) {
+    } catch (caught) {
+      // The SDK reports an abort with its own error; report the signal's reason instead.
+      const error = signal?.aborted === true ? signal.reason : caught
       const errorEvent: LLMErrorEvent = { callId, modelId: requestEvent.modelId, providerName: PROVIDER_NAME, error }
       tc?.observer.onEvent?.(tc.stepContext, 'llm.error', errorEvent)
       throw error

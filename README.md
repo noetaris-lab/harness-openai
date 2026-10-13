@@ -21,7 +21,7 @@ pnpm add @noetaris/harness @noetaris/harness-types @noetaris/harness-openai-mode
 `@noetaris/harness-openai-models` supplies the context-window lookup table used to
 populate `contextWindowSize` on responses and usage events.
 
-Requires Node.js ≥ 22 and `@noetaris/harness` 0.7.0 or later (the provider request runs inside `TelemetryContext.within`).
+Requires Node.js ≥ 22, `@noetaris/harness` 0.7.0 or later (the provider request runs inside `TelemetryContext.within`), and `@noetaris/harness-types` 0.9.0 or later. The adapter uses the `openai` SDK 7.32 or later.
 
 ## Usage
 
@@ -51,10 +51,10 @@ new OpenAI(model: string, options?: OpenAIOptions)
 Implements `LLM` and `ObserverAware`. `OpenAIOptions` accepts `apiKey` and the
 generation parameters `temperature`, `maxTokens`, `topP`, and `seed`, and `captureIO` (below).
 
-- **`invoke(messages, options?)`** — translates harness `Message[]` and `Tool[]` to OpenAI format, calls `chat.completions.create()`, and maps the response back to an `LLMResponse` (including `tool_calls` extraction and a required `usage: { inputTokens, outputTokens, contextWindowSize? }` field; `contextWindowSize` is resolved from `@noetaris/harness-openai-models`).
-- **`withTelemetry(telemetry)`** — returns a per-call-scoped view of the adapter (an `LLM`). The harness calls it once per step, and once per branch, and installs the result as `ctx.llm`, so telemetry travels with each call — concurrent fork branches that share one instance are attributed to their own branch, with no shared field to race on. Callers outside `agent.run()` can instead pass `telemetry` on `invoke`'s options. Each `invoke` emits an `"llm.request"` event (`{ modelId, providerName: 'openai', callId }`) before the call and an `"llm.response"` event (`{ tokens: { input, output }, modelId, stopReason, providerName, contextWindowSize?, callId }`) from the response `usage` after it. If the call throws after `"llm.request"`, an `"llm.error"` event (`{ modelId, providerName, callId, error }`, with the thrown value) is emitted instead of `"llm.response"`, and the error then propagates unchanged. Each `"llm.request"` is followed by exactly one of the two, with the same `callId`, so an observer can pair them.
+- **`invoke(messages, options?)`** — `options` is `{ tools?, signal?, system? }` ([`InvokeOptions`](https://github.com/noetaris-lab/harness-types#types)). Translates harness `Message[]` and `Tool[]` to OpenAI format, calls `chat.completions.create()`, and maps the response back to an `LLMResponse` (including `tool_calls` extraction and a required `usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens?, contextWindowSize? }` field; `contextWindowSize` is resolved from `@noetaris/harness-openai-models`; see [Prompt caching](#prompt-caching)).
+- **`withTelemetry(telemetry)`** — returns a per-call-scoped view of the adapter (an `LLM`). The harness calls it once per step, and once per branch, and installs the result as `ctx.llm`, so telemetry travels with each call — concurrent fork branches that share one instance are attributed to their own branch, with no shared field to race on. Callers outside `agent.run()` can instead pass `telemetry` on `invoke`'s options. Each `invoke` emits an `"llm.request"` event (`{ modelId, providerName: 'openai', callId }`) before the call and an `"llm.response"` event (`{ tokens: { input, output, cacheRead, cacheWrite? }, modelId, stopReason, providerName, contextWindowSize?, callId }`) from the response `usage` after it. If the call throws after `"llm.request"`, an `"llm.error"` event (`{ modelId, providerName, callId, error }`, with the thrown value) is emitted instead of `"llm.response"`, and the error then propagates unchanged. Each `"llm.request"` is followed by exactly one of the two, with the same `callId`, so an observer can pair them.
 - **Request scope** — inside `agent.run()`, the provider request (`chat.completions.create()`) runs inside `tc.within('llm.request', { callId })`, the scope of the `"llm.request"` event. With the OTel observer and its GenAI extension ([`@noetaris/harness-otel-genai`](https://github.com/noetaris-lab/harness-otel-genai)) the `chat` span is the active span there, so auto-instrumented HTTP calls nest under it. A provider error emits `"llm.error"` instead of `"llm.response"` and propagates unchanged.
-- **`captureIO`** (default `false`) — with `true`, `"llm.request"` also carries `messages` and `tools` (the harness `messages` and `tools` passed to `invoke`, not the translated provider payload; `tools` only when you passed some) and `"llm.response"` carries `output`, the `LLMResponse` returned to you. They may contain sensitive data. The GenAI extension records them only when its `captureInputs` / `captureOutputs` option is on as well — see [Content capture](https://github.com/noetaris-lab/harness-otel-genai#content-capture).
+- **`captureIO`** (default `false`) — with `true`, `"llm.request"` also carries `messages`, `tools` and `system` (the harness values passed to `invoke`, not the translated provider payload; `tools` and `system` only when you passed them) and `"llm.response"` carries `output`, the `LLMResponse` returned to you. They may contain sensitive data. The GenAI extension records them only when its `captureInputs` / `captureOutputs` option is on as well — see [Content capture](https://github.com/noetaris-lab/harness-otel-genai#content-capture).
 
 ### Image input
 
@@ -88,11 +88,74 @@ const response = await llm.invoke([
 - The adapter does not check that the model can read images. The provider decides.
 - Images kept in session state are stored again on every run. See [Large media in session state](https://github.com/noetaris-lab/harness/blob/main/LIMITATIONS.md).
 
+### System prompt
+
+Pass `system` to `invoke`. The adapter sends it as the first message, with role `developer`:
+
+```ts
+await llm.invoke(messages, { system: 'You are a careful code reviewer.' })
+// → [{ role: 'developer', content: 'You are a careful code reviewer.' }, ...messages]
+
+await llm.invoke(messages, {
+  system: [{ type: 'text', text: styleGuide }, { type: 'text', text: 'Review the diff below.' }],
+})
+// → [{ role: 'developer', content: [{ type: 'text', text: … }, { type: 'text', text: … }] }, ...messages]
+```
+
+- The role is always `developer`. OpenAI's API reference says that with o1 models and newer, `developer` messages replace `system` messages.
+- A string is sent as a string; text blocks are sent as text parts, in order. `cachePoint` is not sent (see below).
+- No `system` option: no developer message is added. An empty string or empty array is sent as given.
+- The meaning of the option is in the [`types` README](https://github.com/noetaris-lab/harness-types#system-prompt).
+
+### Prompt caching
+
+OpenAI caches the start of long prompts by itself; there is nothing to mark.
+
+- `cachePoint` on a block is ignored: the adapter does not send it.
+- `usage.cacheReadTokens` is always present: the `cached_tokens` OpenAI reports, or `0` when it reports none.
+- `usage.cacheWriteTokens` is present only when OpenAI reports `cache_write_tokens`. When it is absent, the number of tokens written is unknown, not `0`.
+- `usage.inputTokens` is OpenAI's `prompt_tokens`, which already includes the cached tokens. Both cache counts are parts of it.
+- The `"llm.response"` event carries the same numbers as `tokens.cacheRead` / `tokens.cacheWrite`.
+
+The price formula is in the [`types` README](https://github.com/noetaris-lab/harness-types#prompt-caching).
+
+### Cancelling a call
+
+Pass an `AbortSignal` as `signal`. The adapter hands it to the OpenAI SDK, which closes the HTTP request when it aborts:
+
+```ts
+await llm.invoke(messages, { signal: AbortSignal.timeout(30_000) })
+
+// inside a step: let run.stop() cut the call
+await ctx.llm.invoke(state.messages, { signal: ctx.signal })
+```
+
+- `invoke` rejects with `signal.reason` (an `AbortError` or `TimeoutError` `DOMException` for the default reasons), not with the SDK's `APIUserAbortError`.
+- Already aborted when `invoke` is called: it rejects at once, with no event and no request.
+- Aborted after `"llm.request"`: `"llm.error"` is emitted with `error: signal.reason`, then `invoke` rejects with it.
+- Aborting frees the caller and closes the connection. It does not guarantee that OpenAI stops billing for the request.
+
+The full rules are in the [`types` README](https://github.com/noetaris-lab/harness-types#cancelling-a-call).
+
 ### `MockOpenAI`
 
 A deterministic test double for use in tests and demos without a real API key.
 
-`new MockOpenAI(responses?, { captureIO })` — with `captureIO: true`, `"llm.request"` carries the `messages` and `tools` passed to `invoke` as given (the mock does no translation) and `"llm.response"` carries the returned response as `output`. Like the adapter, it answers inside `tc.within('llm.request', { callId })`. When its queue is empty it emits `"llm.error"` with the empty-queue error, then throws it.
+`new MockOpenAI(responses?, { captureIO, latencyMs })`:
+
+- **`captureIO: true`** — `"llm.request"` carries the `messages`, `tools` and `system` passed to `invoke` as given (the mock does no translation) and `"llm.response"` carries the returned response as `output`.
+- **`latencyMs`** — waits that long before answering. The wait listens to the call's `signal`, so a test can cut a slow call with `AbortSignal.timeout()` or `ctx.signal`.
+- **Abort** behaves as in the adapter: already aborted → rejects with `signal.reason` and emits nothing; aborted while waiting → `"llm.error"` with `signal.reason`, then rejects with it.
+- **`"llm.response"` `tokens`** are the `usage` of the returned response (`cacheRead` / `cacheWrite` only when that usage has them).
+- **`lastMessages` and `lastOptions`** hold the messages and the options (`tools`, `signal`, `system`; not `telemetry`) of the last call. Both are set when the call starts, so they are there even when it fails:
+
+```ts
+const llm = new MockOpenAI(response, { latencyMs: 5_000 })
+// ... run a step that calls ctx.llm.invoke(messages, { signal: ctx.signal })
+expect(llm.lastOptions.signal).toBeDefined()
+```
+
+Like the adapter, it answers inside `tc.within('llm.request', { callId })`. When its queue is empty it emits `"llm.error"` with the empty-queue error, then throws it.
 
 ## Related Packages
 

@@ -439,7 +439,7 @@ describe('OpenAI', () => {
       expect(onEvent).toHaveBeenCalledWith(
         expect.any(Object),
         'llm.response',
-        expect.objectContaining({ tokens: { input: 10, output: 5 }, modelId: 'gpt-4o-mini', stopReason: 'end', providerName: 'openai' }),
+        expect.objectContaining({ tokens: { input: 10, output: 5, cacheRead: 0 }, modelId: 'gpt-4o-mini', stopReason: 'end', providerName: 'openai' }),
       )
     })
 
