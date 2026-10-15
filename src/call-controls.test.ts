@@ -70,6 +70,22 @@ function createWaitingOnSignal() {
 
 const params = () => mockCreate.mock.calls[0]![0] as Record<string, unknown>
 
+const BP = { mode: 'explicit' }
+
+// A text block marked as a cache point.
+const marked = (text: string): TextBlock => ({ type: 'text', text, cachePoint: true })
+
+// A model OpenAI ships before gpt-5.6: it rejects prompt_cache_breakpoint.
+const OLD_MODEL = 'gpt-4o'
+
+// Counts the content parts of translated messages that carry a cache breakpoint.
+function breakpointCount(messages: unknown): number {
+  return (messages as Array<{ content: unknown }>)
+    .flatMap((m) => (Array.isArray(m.content) ? m.content as Array<Record<string, unknown>> : []))
+    .filter((part) => 'prompt_cache_breakpoint' in part)
+    .length
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   mockCreate.mockResolvedValue(stopResponse({ prompt_tokens: 10, completion_tokens: 5 }))
@@ -170,7 +186,7 @@ describe('OpenAI — cancellation', () => {
 
 describe('OpenAI — usage and cache counts', () => {
 
-  it('maps cached and cache-write tokens as parts of prompt_tokens', async () => {
+  it('maps cached and cache-write tokens as parts of prompt_tokens, the writes under the 30m TTL', async () => {
     mockCreate.mockResolvedValue(stopResponse({
       prompt_tokens: 100,
       completion_tokens: 5,
@@ -180,8 +196,8 @@ describe('OpenAI — usage and cache counts', () => {
 
     const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer) })
 
-    expect(result.usage).toEqual({ inputTokens: 100, outputTokens: 5, cacheReadTokens: 60, cacheWriteTokens: 30 })
-    expect(rec.response().tokens).toEqual({ input: 100, output: 5, cacheRead: 60, cacheWrite: 30 })
+    expect(result.usage).toEqual({ inputTokens: 100, outputTokens: 5, cacheReadTokens: 60, cacheWriteTokens: 30, cacheWriteTokensByTtl: { '30m': 30 } })
+    expect(rec.response().tokens).toEqual({ input: 100, output: 5, cacheRead: 60, cacheWrite: 30, cacheWriteByTtl: { '30m': 30 } })
   })
 
   it.each([
@@ -198,7 +214,7 @@ describe('OpenAI — usage and cache counts', () => {
     expect(rec.response().tokens).toEqual({ input: 10, output: 5, cacheRead: 0 })
   })
 
-  it('reports a cache-write count of 0 when OpenAI sends 0', async () => {
+  it('reports a cache-write count of 0, split under the 30m TTL, when OpenAI sends 0', async () => {
     mockCreate.mockResolvedValue(stopResponse({
       prompt_tokens: 10,
       completion_tokens: 5,
@@ -207,7 +223,7 @@ describe('OpenAI — usage and cache counts', () => {
 
     const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
 
-    expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 })
+    expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, cacheWriteTokensByTtl: { '30m': 0 } })
   })
 
   it('reports zero counts when usage is absent', async () => {
@@ -271,13 +287,13 @@ describe('OpenAI — system prompt and cachePoint', () => {
     ])
   })
 
-  it('sends system blocks as text parts without cachePoint', async () => {
+  it('sends a marked system block as a text part with a cache breakpoint, and an unmarked one without', async () => {
     await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }], {
       system: [{ type: 'text', text: 'rules', cachePoint: true }, { type: 'text', text: 'task' }],
     })
 
     expect(params().messages).toEqual([
-      { role: 'developer', content: [{ type: 'text', text: 'rules' }, { type: 'text', text: 'task' }] },
+      { role: 'developer', content: [{ type: 'text', text: 'rules', prompt_cache_breakpoint: BP }, { type: 'text', text: 'task' }] },
       { role: 'user', content: 'hi' },
     ])
   })
@@ -309,10 +325,80 @@ describe('OpenAI — system prompt and cachePoint', () => {
     expect('system' in off.request()).toBe(false)
   })
 
-  it('sends user blocks without cachePoint', async () => {
-    await new OpenAI(MODEL).invoke([{ role: 'user', content: [{ type: 'text', text: 'doc', cachePoint: true }] }])
+  it('sends marked user text and image parts with a cache breakpoint, and unmarked ones without', async () => {
+    await new OpenAI(MODEL).invoke([{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'doc', cachePoint: true },
+        { type: 'image', data: 'AAAA', mediaType: 'image/png', cachePoint: true },
+        { type: 'image', data: 'BBBB', mediaType: 'image/png' },
+      ],
+    }])
 
-    expect(params().messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'doc' }] }])
+    expect(params().messages).toEqual([{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'doc', prompt_cache_breakpoint: BP },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' }, prompt_cache_breakpoint: BP },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,BBBB' } },
+      ],
+    }])
+  })
+
+  it('leaves the cache breakpoint out for a model known to predate gpt-5.6, and still makes the call', async () => {
+    await new OpenAI(OLD_MODEL).invoke([{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'doc', cachePoint: true },
+        { type: 'image', data: 'AAAA', mediaType: 'image/png', cachePoint: true },
+      ],
+    }], { system: [{ type: 'text', text: 'rules', cachePoint: true }] })
+
+    expect(mockCreate).toHaveBeenCalledTimes(1)
+    expect(breakpointCount(params().messages)).toBe(0)
+  })
+
+  it('rejects a fourth cache point across system and messages before llm.request', async () => {
+    const rec = recordingObserver()
+
+    const error = await new OpenAI(MODEL).invoke([
+      { role: 'user', content: [marked('turn 1')] },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: [marked('turn 3')] },
+    ], { system: [marked('rules'), marked('style')], telemetry: telemetryFor(rec.observer) }).catch((e: unknown) => e)
+
+    expect((error as Error).message).toBe('Too many cache points for OpenAI: 4. At most 3 are allowed per request (system and messages together).')
+    expect(mockCreate).not.toHaveBeenCalled()
+    expect(rec.events).toEqual([])
+  })
+
+  it('sends three cache points', async () => {
+    await new OpenAI(MODEL).invoke([{ role: 'user', content: [marked('doc')] }], { system: [marked('rules'), marked('style')] })
+
+    expect(breakpointCount(params().messages)).toBe(3)
+  })
+
+  it('does not count cache points for a model known to predate gpt-5.6', async () => {
+    await new OpenAI(OLD_MODEL).invoke(
+      [{ role: 'user', content: [marked('a'), marked('b'), marked('c')] }],
+      { system: [marked('rules'), marked('style')] },
+    )
+
+    expect(mockCreate).toHaveBeenCalledTimes(1)
+    expect(breakpointCount(params().messages)).toBe(0)
+  })
+
+  it('an already aborted signal wins over too many cache points', async () => {
+    const controller = new AbortController()
+    const reason = new Error('cancelled')
+    controller.abort(reason)
+
+    const error = await new OpenAI(MODEL).invoke(
+      [{ role: 'user', content: [marked('a'), marked('b')] }],
+      { system: [marked('rules'), marked('style')], signal: controller.signal },
+    ).catch((e: unknown) => e)
+
+    expect(error).toBe(reason)
   })
 
 })

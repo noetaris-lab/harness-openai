@@ -18,10 +18,11 @@ Peer dependencies:
 pnpm add @noetaris/harness @noetaris/harness-types @noetaris/harness-openai-models
 ```
 
-`@noetaris/harness-openai-models` supplies the context-window lookup table used to
-populate `contextWindowSize` on responses and usage events.
+`@noetaris/harness-openai-models` supplies the OpenAI model facts the adapter looks up by model ID:
+the context window that populates `contextWindowSize` on responses and usage events, and whether
+the model accepts cache breakpoints.
 
-Requires Node.js ≥ 22, `@noetaris/harness` 0.7.0 or later (the provider request runs inside `TelemetryContext.within`), and `@noetaris/harness-types` 0.9.0 or later. The adapter uses the `openai` SDK 7.32 or later.
+Requires Node.js ≥ 22, `@noetaris/harness` 0.7.0 or later (the provider request runs inside `TelemetryContext.within`), `@noetaris/harness-types` 0.9.0 or later, and `@noetaris/harness-openai-models` 0.2.0 or later. The adapter uses the `openai` SDK 7.32 or later.
 
 ## Usage
 
@@ -66,7 +67,7 @@ Implements `LLM` and `ObserverAware`. `OpenAIOptions` accepts `apiKey` and the
 generation parameters `temperature`, `maxTokens`, `topP`, and `seed`, `captureIO` (below), and
 `promptCacheRetention` and `promptCacheKey` (see [Prompt caching](#prompt-caching)).
 
-- **`invoke(messages, options?)`** — `options` is `{ tools?, signal?, system? }` ([`InvokeOptions`](https://github.com/noetaris-lab/harness-types#types)). Translates harness `Message[]` and `Tool[]` to OpenAI format, calls `chat.completions.create()`, and maps the response back to an `LLMResponse` (including `tool_calls` extraction and a required `usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens?, contextWindowSize? }` field; `contextWindowSize` is resolved from `@noetaris/harness-openai-models`; see [Prompt caching](#prompt-caching)).
+- **`invoke(messages, options?)`** — `options` is `{ tools?, signal?, system? }` ([`InvokeOptions`](https://github.com/noetaris-lab/harness-types#types)). Translates harness `Message[]` and `Tool[]` to OpenAI format, calls `chat.completions.create()`, and maps the response back to an `LLMResponse` (including `tool_calls` extraction and a required `usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens?, cacheWriteTokensByTtl?, contextWindowSize? }` field; `contextWindowSize` is resolved from `@noetaris/harness-openai-models`; see [Prompt caching](#prompt-caching)).
 - **`withTelemetry(telemetry)`** — returns a per-call-scoped view of the adapter (an `LLM`). The harness calls it once per step, and once per branch, and installs the result as `ctx.llm`, so telemetry travels with each call — concurrent fork branches that share one instance are attributed to their own branch, with no shared field to race on. Callers outside `agent.run()` can instead pass `telemetry` on `invoke`'s options. Each `invoke` emits an `"llm.request"` event (`{ modelId, providerName: 'openai', callId }`) before the call and an `"llm.response"` event (`{ tokens: { input, output, cacheRead, cacheWrite? }, modelId, stopReason, providerName, contextWindowSize?, callId }`) from the response `usage` after it. If the call throws after `"llm.request"`, an `"llm.error"` event (`{ modelId, providerName, callId, error }`, with the thrown value) is emitted instead of `"llm.response"`, and the error then propagates unchanged. Each `"llm.request"` is followed by exactly one of the two, with the same `callId`, so an observer can pair them.
 - **Request scope** — inside `agent.run()`, the provider request (`chat.completions.create()`) runs inside `tc.within('llm.request', { callId })`, the scope of the `"llm.request"` event. With the OTel observer and its GenAI extension ([`@noetaris/harness-otel-genai`](https://github.com/noetaris-lab/harness-otel-genai)) the `chat` span is the active span there, so auto-instrumented HTTP calls nest under it. A provider error emits `"llm.error"` instead of `"llm.response"` and propagates unchanged.
 - **`captureIO`** (default `false`) — with `true`, `"llm.request"` also carries `messages`, `tools` and `system` (the harness values passed to `invoke`, not the translated provider payload; `tools` and `system` only when you passed them) and `"llm.response"` carries `output`, the `LLMResponse` returned to you. They may contain sensitive data. The GenAI extension records them only when its `captureInputs` / `captureOutputs` option is on as well — see [Content capture](https://github.com/noetaris-lab/harness-otel-genai#content-capture).
@@ -118,24 +119,39 @@ await llm.invoke(messages, {
 ```
 
 - The role is always `developer`. OpenAI's API reference says that with o1 models and newer, `developer` messages replace `system` messages.
-- A string is sent as a string; text blocks are sent as text parts, in order. `cachePoint` is not sent (see below).
+- A string is sent as a string; text blocks are sent as text parts, in order. A block's `cachePoint` becomes a cache breakpoint on its part (see below).
 - No `system` option: no developer message is added. An empty string or empty array is sent as given.
 - The meaning of the option is in the [`types` README](https://github.com/noetaris-lab/harness-types#system-prompt).
 
 ### Prompt caching
 
-OpenAI caches the start of long prompts by itself; there is nothing to mark.
+OpenAI caches the start of long prompts by itself. On gpt-5.6 and later, the end of each message, the developer (system) message included, is cached with nothing marked.
 
-- `cachePoint` on a block is ignored: the adapter does not send it.
+**Cache points.** `cachePoint: true` on a text block (system or user) or an image block is sent as `prompt_cache_breakpoint: { mode: 'explicit' }` on that part. It ends a reusable prefix inside a message, for example a system prompt split into a stable block (marked) and a per-session block:
+
+```ts
+await llm.invoke(messages, {
+  system: [{ type: 'text', text: styleGuide, cachePoint: true }, { type: 'text', text: sessionNotes }],
+})
+// → developer content: [{ type: 'text', text: …, prompt_cache_breakpoint: { mode: 'explicit' } }, { type: 'text', text: … }]
+```
+
+- Observed on gpt-5.6 (October 2026): only the first cache point of a request takes effect, and a cache point earlier in the developer message stops the end of that message from being cached. OpenAI documents up to three. Put the most valuable cache point first.
+- At most 3 cache points per request (system and messages together) on models that get the field; more throws before the call, with no events. Until 0.11.0 cache points were ignored, so an agent with 4 (allowed on Anthropic) now throws on gpt-5.6 and later.
+- Models before gpt-5.6 reject the field. The adapter leaves it out, and does not count cache points, for models known by name to be older: gpt-3.5, gpt-4.x, chatgpt-, o1/o3/o4, gpt-5 through gpt-5.5, and `ft:` fine-tunes of them (`acceptsCacheBreakpoints` in `@noetaris/harness-openai-models`). There `cachePoint` has no effect.
+- Other names (Azure deployments, new models) get the field. If such a model is older than gpt-5.6, OpenAI returns a 400 `prompt_cache_breakpoint is not supported on this model`; remove `cachePoint` for it.
+
+**Usage.**
+
 - `usage.cacheReadTokens` is always present: the `cached_tokens` OpenAI reports, or `0` when it reports none.
 - `usage.cacheWriteTokens` is present only when OpenAI reports `cache_write_tokens`. When it is absent, the number of tokens written is unknown, not `0`.
 - `usage.inputTokens` is OpenAI's `prompt_tokens`, which already includes the cached tokens. Both cache counts are parts of it.
-- The `"llm.response"` event carries the same numbers as `tokens.cacheRead` / `tokens.cacheWrite`.
-- `usage.cacheWriteTokensByTtl` is not reported.
+- `usage.cacheWriteTokensByTtl` is `{ '30m': cacheWriteTokens }` when OpenAI reports writes (gpt-5.6 and later; 30 minutes is the only cache TTL there), and absent otherwise.
+- The `"llm.response"` event carries the same numbers as `tokens.cacheRead` / `tokens.cacheWrite` / `tokens.cacheWriteByTtl`.
 
 **Retention.** `promptCacheRetention` sets how long OpenAI may keep the cached prefixes, sent as `prompt_cache_retention`: `'in_memory'` (about 5–10 minutes idle, at most 1 hour) or `'24h'` (up to 24 hours). It is a maximum. When absent, OpenAI's default applies: `24h`, or `in_memory` for organizations with zero data retention. gpt-5.5 and later accept only `'24h'`; the adapter does not check the model. OpenAI's SDK marks `prompt_cache_retention` deprecated in favour of `prompt_cache_options.ttl`, a minimum lifetime for gpt-5.6 and later that this adapter does not send; the two are independent, and retention remains the only choice for older models.
 
-**Cache key.** `promptCacheKey` is sent as `prompt_cache_key`. Requests with the same prefix and key go to the same cache, which raises the hit rate. Keep each key under about 15 requests per minute; above that, requests spread over more machines and hit less often. The key is a constructor option, so use one instance per tenant:
+**Cache key.** `promptCacheKey` is sent as `prompt_cache_key`. Requests with the same prefix and key go to the same cache, which raises the hit rate. Keep each key under about 15 requests per minute; above that, requests spread over more machines and hit less often. On gpt-5.6, requests with different keys do not share cache entries (observed October 2026), so a per-tenant key also keeps tenants' cached prefixes apart. The key is a constructor option, so use one instance per tenant:
 
 ```ts
 const llmFor = (tenantId: string) =>
@@ -186,7 +202,7 @@ Like the adapter, it answers inside `tc.within('llm.request', { callId })`. When
 
 - [`@noetaris/harness`](https://github.com/noetaris-lab/harness) — core execution engine
 - [`@noetaris/harness-types`](https://github.com/noetaris-lab/harness-types) — shared LLM type contract
-- [`@noetaris/harness-openai-models`](https://github.com/noetaris-lab/harness-openai-models) — OpenAI context-window lookup table
+- [`@noetaris/harness-openai-models`](https://github.com/noetaris-lab/harness-openai-models) — OpenAI model facts: context windows and cache-breakpoint support
 - [`@noetaris/harness-anthropic`](https://github.com/noetaris-lab/harness-anthropic) — Anthropic Claude adapter
 - [`@noetaris/harness-google`](https://github.com/noetaris-lab/harness-google) — Google Gemini adapter
 - [`@noetaris/harness-otel`](https://github.com/noetaris-lab/harness-otel) — OpenTelemetry observer bridge

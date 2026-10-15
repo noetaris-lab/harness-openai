@@ -2,10 +2,20 @@ import { randomUUID } from 'node:crypto'
 import type { LLM, Message, ContentBlock, TextBlock, Tool, ToolCall, LLMResponse, LLMUsageEvent, LLMRequestEvent, LLMErrorEvent, InvokeOptions } from '@noetaris/harness-types'
 import type { ObserverAware, TelemetryContext } from '@noetaris/harness'
 import OpenAISDK from 'openai'
-import { getContextWindow } from '@noetaris/harness-openai-models'
+import { getContextWindow, acceptsCacheBreakpoints } from '@noetaris/harness-openai-models'
 import { eventTokens } from './usage.js'
 
 const PROVIDER_NAME = 'openai'
+
+// OpenAI documents four breakpoint writes per request, one of them implicit; past three explicit
+// ones it would silently drop the earliest, usually the system prompt's.
+const MAX_CACHE_POINTS = 3
+
+// The TTL of every cache write: the adapter sends no prompt_cache_options, and 30m is its
+// default and only ttl.
+const CACHE_WRITE_TTL = '30m'
+
+const CACHE_BREAKPOINT = { mode: 'explicit' } as const
 
 /** Options for {@link OpenAI}. */
 export interface OpenAIOptions {
@@ -75,11 +85,13 @@ type OpenAITool = {
 
 const SUPPORTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const
 
-type OpenAITextPart = { type: 'text'; text: string }
+type OpenAICacheBreakpoint = { prompt_cache_breakpoint?: typeof CACHE_BREAKPOINT }
+
+type OpenAITextPart = { type: 'text'; text: string } & OpenAICacheBreakpoint
 
 type OpenAIUserContentPart =
   | OpenAITextPart
-  | { type: 'image_url'; image_url: { url: string } }
+  | ({ type: 'image_url'; image_url: { url: string } } & OpenAICacheBreakpoint)
 
 type OpenAIUserMessage = {
   role: 'user'
@@ -111,35 +123,54 @@ function isSupportedImageType(mediaType: string): boolean {
   return (SUPPORTED_IMAGE_TYPES as readonly string[]).includes(mediaType)
 }
 
-// cachePoint is not sent: OpenAI caches prompt prefixes on its own
-function translateTextBlock(block: TextBlock): OpenAITextPart {
-  return { type: 'text', text: block.text }
+// the breakpoint key only on a marked block, and only when the model accepts it
+function breakpointFor(block: ContentBlock, breakpoints: boolean): OpenAICacheBreakpoint {
+  return breakpoints && block.cachePoint === true ? { prompt_cache_breakpoint: CACHE_BREAKPOINT } : {}
+}
+
+function translateTextBlock(block: TextBlock, breakpoints: boolean): OpenAITextPart {
+  return { type: 'text', text: block.text, ...breakpointFor(block, breakpoints) }
 }
 
 // string in, string out; a block array maps to a new array of OpenAI content parts
-function translateUserContent(content: string | ContentBlock[]): string | OpenAIUserContentPart[] {
+function translateUserContent(content: string | ContentBlock[], breakpoints: boolean): string | OpenAIUserContentPart[] {
   if (typeof content === 'string') return content
 
   return content.map((block): OpenAIUserContentPart => {
-    if (block.type === 'text') return translateTextBlock(block)
+    if (block.type === 'text') return translateTextBlock(block, breakpoints)
 
     if (!isSupportedImageType(block.mediaType)) {
       throw new Error(
         `Unsupported image media type "${block.mediaType}" for OpenAI. Supported: ${SUPPORTED_IMAGE_TYPES.join(', ')}.`
       )
     }
-    return { type: 'image_url', image_url: { url: `data:${block.mediaType};base64,${block.data}` } }
+    return {
+      type: 'image_url',
+      image_url: { url: `data:${block.mediaType};base64,${block.data}` },
+      ...breakpointFor(block, breakpoints),
+    }
   })
 }
 
-function translateSystem(system: string | TextBlock[]): OpenAIDeveloperMessage {
-  return { role: 'developer', content: typeof system === 'string' ? system : system.map(translateTextBlock) }
+function translateSystem(system: string | TextBlock[], breakpoints: boolean): OpenAIDeveloperMessage {
+  return {
+    role: 'developer',
+    content: typeof system === 'string' ? system : system.map((block) => translateTextBlock(block, breakpoints)),
+  }
 }
 
-function translateMessages(messages: Message[]): OpenAIMessage[] {
+function countCachePoints(messages: Message[], system: string | TextBlock[] | undefined): number {
+  const blocks: ContentBlock[] = Array.isArray(system) ? [...system] : []
+  for (const msg of messages) {
+    if (msg.role === 'user' && typeof msg.content !== 'string') blocks.push(...msg.content)
+  }
+  return blocks.filter((b) => b.cachePoint === true).length
+}
+
+function translateMessages(messages: Message[], breakpoints: boolean): OpenAIMessage[] {
   return messages.map((msg): OpenAIMessage => {
     if (msg.role === 'user') {
-      return { role: 'user', content: translateUserContent(msg.content) }
+      return { role: 'user', content: translateUserContent(msg.content, breakpoints) }
     }
     if (msg.role === 'assistant') {
       if (msg.toolCalls && msg.toolCalls.length > 0) {
@@ -246,9 +277,19 @@ export class OpenAI implements LLM, ObserverAware {
     signal?.throwIfAborted()
 
     const system = options?.system
+    // Older models reject the breakpoint field, so their cache points are neither sent nor counted.
+    const breakpoints = acceptsCacheBreakpoints(this.model)
+    if (breakpoints) {
+      const cachePoints = countCachePoints(messages, system)
+      if (cachePoints > MAX_CACHE_POINTS) {
+        throw new Error(
+          `Too many cache points for OpenAI: ${cachePoints}. At most ${MAX_CACHE_POINTS} are allowed per request (system and messages together).`
+        )
+      }
+    }
     const translatedMessages = [
-      ...(system !== undefined ? [translateSystem(system)] : []),
-      ...translateMessages(messages),
+      ...(system !== undefined ? [translateSystem(system, breakpoints)] : []),
+      ...translateMessages(messages, breakpoints),
     ]
     const tools = options?.tools
     const tc = options?.telemetry
@@ -331,7 +372,9 @@ export class OpenAI implements LLM, ObserverAware {
           outputTokens: response.usage?.completion_tokens ?? 0,
           cacheReadTokens: details?.cached_tokens ?? 0,
           // absent when OpenAI does not report writes: unknown, not 0
-          ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+          ...(cacheWriteTokens !== undefined
+            ? { cacheWriteTokens, cacheWriteTokensByTtl: { [CACHE_WRITE_TTL]: cacheWriteTokens } }
+            : {}),
           ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
         },
       }

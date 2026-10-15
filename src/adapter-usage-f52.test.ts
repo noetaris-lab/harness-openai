@@ -11,7 +11,8 @@ vi.mock('openai', () => {
   return { default: MockOpenAISDK }
 })
 
-vi.mock('@noetaris/harness-openai-models', () => ({
+vi.mock('@noetaris/harness-openai-models', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@noetaris/harness-openai-models')>(),
   getContextWindow: vi.fn().mockReturnValue(128000),
 }))
 

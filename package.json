@@ -40,7 +40,7 @@
   },
   "peerDependencies": {
     "@noetaris/harness": ">=0.7.0",
-    "@noetaris/harness-openai-models": ">=0.1.0",
+    "@noetaris/harness-openai-models": ">=0.2.0",
     "@noetaris/harness-types": ">=0.10.0"
   },
   "devDependencies": {
