@@ -26,18 +26,32 @@ Requires Node.js ≥ 22, `@noetaris/harness` 0.7.0 or later (the provider reques
 ## Usage
 
 ```ts
+import { createHarness, createAgent, field, runtime } from '@noetaris/harness'
+import type { LLM, Message } from '@noetaris/harness-types'
 import { OpenAI } from '@noetaris/harness-openai'
 
 // The model ID is the required first argument; options are optional.
-const llm = new OpenAI('gpt-4o-mini', {
-  apiKey: process.env.OPENAI_API_KEY, // defaults to the OPENAI_API_KEY env var
+const llm = new OpenAI('gpt-4o-mini') // apiKey defaults to the OPENAI_API_KEY env var
+
+const h = createHarness<{ llm: LLM }>()({
+  messages: field<Message[]>({ default: () => [], reduce: (a, b) => [...a, ...b] }),
 })
+  .provide('llm', runtime()) // supplied at agent.run()
+  .loop((loop) => {
+    loop.start().step('reply', {
+      run: async (state, ctx) => {
+        const res = await ctx.llm.invoke(state.messages, {
+          system: 'You are a helpful assistant.',
+          signal: ctx.signal, // let run.stop() cut the call
+        })
+        return { messages: [{ role: 'assistant', content: res.text }] }
+      },
+      route: () => 'done',
+    }).on('done').end()
+  })
 
-// Wire into a harness provider slot
-h.provide('model', runtime())
-
-const agent = createAgent(h, { prompts: { system: '...' } })
-const run = agent.run(initialState, { model: llm })
+const agent = createAgent('my-agent', h, {})
+const outcome = await agent.run({ messages: [{ role: 'user', content: 'Hello' }] }, { llm })
 ```
 
 ## API
