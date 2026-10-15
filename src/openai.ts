@@ -39,6 +39,20 @@ export interface OpenAIOptions {
    * Default: `false`.
    */
   captureIO?: boolean
+  /**
+   * Maximum time OpenAI may keep this instance's cached prompt prefixes: `'in_memory'` (about
+   * 5–10 minutes idle, at most 1 hour) or `'24h'`. Sent as `prompt_cache_retention`. When absent,
+   * OpenAI's default applies: `24h`, or `in_memory` for organizations with zero data retention.
+   * Models from gpt-5.5 on accept only `'24h'`. OpenAI's SDK marks the field deprecated in favour
+   * of `prompt_cache_options.ttl` (a minimum lifetime, gpt-5.6 and later); the two are independent.
+   */
+  promptCacheRetention?: 'in_memory' | '24h'
+  /**
+   * Routing key for OpenAI's prompt cache, sent as `prompt_cache_key`. Requests with the same
+   * prefix and key go to the same cache. Keep each key under about 15 requests per minute.
+   * When absent, none is sent.
+   */
+  promptCacheKey?: string
 }
 
 type OpenAIToolCall = {
@@ -263,6 +277,8 @@ export class OpenAI implements LLM, ObserverAware {
         ...(this.options?.maxTokens !== undefined ? { max_tokens: this.options.maxTokens } : {}),
         ...(this.options?.topP !== undefined ? { top_p: this.options.topP } : {}),
         ...(this.options?.seed !== undefined ? { seed: this.options.seed } : {}),
+        ...(this.options?.promptCacheRetention !== undefined ? { prompt_cache_retention: this.options.promptCacheRetention } : {}),
+        ...(this.options?.promptCacheKey !== undefined ? { prompt_cache_key: this.options.promptCacheKey } : {}),
       }
       const request = () => signal !== undefined
         ? this.client.chat.completions.create(params, { signal })

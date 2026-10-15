@@ -13,6 +13,7 @@ vi.mock('openai', () => {
 })
 
 import { OpenAI } from './openai.js'
+import type { OpenAIOptions } from './openai.js'
 import { MockOpenAI, MockOpenAIEmptyQueueError } from './mock-openai.js'
 
 // Stands in for the SDK's APIUserAbortError, which is not the signal's reason.
@@ -219,6 +220,46 @@ describe('OpenAI — usage and cache counts', () => {
 
 })
 
+describe('OpenAI — prompt cache options', () => {
+
+  it('sends promptCacheRetention as prompt_cache_retention, and no key when the key is unset', async () => {
+    await new OpenAI(MODEL, { promptCacheRetention: '24h' }).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(params().prompt_cache_retention).toBe('24h')
+    expect(params()).not.toHaveProperty('prompt_cache_key')
+  })
+
+  it('sends promptCacheKey as prompt_cache_key, and no retention when retention is unset', async () => {
+    await new OpenAI(MODEL, { promptCacheKey: 'tenant-a' }).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(params().prompt_cache_key).toBe('tenant-a')
+    expect(params()).not.toHaveProperty('prompt_cache_retention')
+  })
+
+  it('passes both values through without checking the model', async () => {
+    await new OpenAI('gpt-5.5', { promptCacheRetention: 'in_memory', promptCacheKey: '' }).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(params().prompt_cache_retention).toBe('in_memory')
+    expect(params().prompt_cache_key).toBe('')
+  })
+
+  it('passes a retention value outside the type through as given', async () => {
+    // as: a JavaScript caller can pass any string; OpenAI validates it
+    const options = { promptCacheRetention: '1h' } as unknown as OpenAIOptions
+    await new OpenAI(MODEL, options).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(params().prompt_cache_retention).toBe('1h')
+  })
+
+  it('sends neither key when neither option is set', async () => {
+    await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(params()).not.toHaveProperty('prompt_cache_retention')
+    expect(params()).not.toHaveProperty('prompt_cache_key')
+  })
+
+})
+
 describe('OpenAI — system prompt and cachePoint', () => {
 
   it('sends a string system prompt as a leading developer message', async () => {
@@ -300,6 +341,16 @@ describe('MockOpenAI — call controls', () => {
     await new MockOpenAI(plain).invoke([], { telemetry: telemetryFor(rec.observer) })
 
     expect(rec.response().tokens).toEqual({ input: 7, output: 3 })
+    expect(rec.response().tokens).not.toHaveProperty('cacheWriteByTtl')
+  })
+
+  it('llm.response tokens mirror the TTL split of the returned usage', async () => {
+    const rec = recordingObserver()
+    const mock = new MockOpenAI(response({ inputTokens: 60, outputTokens: 5, cacheWriteTokens: 3, cacheWriteTokensByTtl: { '30m': 3 } }))
+
+    await mock.invoke([], { telemetry: telemetryFor(rec.observer) })
+
+    expect(rec.response().tokens).toHaveProperty('cacheWriteByTtl', { '30m': 3 })
   })
 
   it('waits latencyMs before answering', async () => {

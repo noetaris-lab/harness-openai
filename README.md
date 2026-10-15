@@ -63,7 +63,8 @@ new OpenAI(model: string, options?: OpenAIOptions)
 ```
 
 Implements `LLM` and `ObserverAware`. `OpenAIOptions` accepts `apiKey` and the
-generation parameters `temperature`, `maxTokens`, `topP`, and `seed`, and `captureIO` (below).
+generation parameters `temperature`, `maxTokens`, `topP`, and `seed`, `captureIO` (below), and
+`promptCacheRetention` and `promptCacheKey` (see [Prompt caching](#prompt-caching)).
 
 - **`invoke(messages, options?)`** — `options` is `{ tools?, signal?, system? }` ([`InvokeOptions`](https://github.com/noetaris-lab/harness-types#types)). Translates harness `Message[]` and `Tool[]` to OpenAI format, calls `chat.completions.create()`, and maps the response back to an `LLMResponse` (including `tool_calls` extraction and a required `usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens?, contextWindowSize? }` field; `contextWindowSize` is resolved from `@noetaris/harness-openai-models`; see [Prompt caching](#prompt-caching)).
 - **`withTelemetry(telemetry)`** — returns a per-call-scoped view of the adapter (an `LLM`). The harness calls it once per step, and once per branch, and installs the result as `ctx.llm`, so telemetry travels with each call — concurrent fork branches that share one instance are attributed to their own branch, with no shared field to race on. Callers outside `agent.run()` can instead pass `telemetry` on `invoke`'s options. Each `invoke` emits an `"llm.request"` event (`{ modelId, providerName: 'openai', callId }`) before the call and an `"llm.response"` event (`{ tokens: { input, output, cacheRead, cacheWrite? }, modelId, stopReason, providerName, contextWindowSize?, callId }`) from the response `usage` after it. If the call throws after `"llm.request"`, an `"llm.error"` event (`{ modelId, providerName, callId, error }`, with the thrown value) is emitted instead of `"llm.response"`, and the error then propagates unchanged. Each `"llm.request"` is followed by exactly one of the two, with the same `callId`, so an observer can pair them.
@@ -130,6 +131,16 @@ OpenAI caches the start of long prompts by itself; there is nothing to mark.
 - `usage.cacheWriteTokens` is present only when OpenAI reports `cache_write_tokens`. When it is absent, the number of tokens written is unknown, not `0`.
 - `usage.inputTokens` is OpenAI's `prompt_tokens`, which already includes the cached tokens. Both cache counts are parts of it.
 - The `"llm.response"` event carries the same numbers as `tokens.cacheRead` / `tokens.cacheWrite`.
+- `usage.cacheWriteTokensByTtl` is not reported.
+
+**Retention.** `promptCacheRetention` sets how long OpenAI may keep the cached prefixes, sent as `prompt_cache_retention`: `'in_memory'` (about 5–10 minutes idle, at most 1 hour) or `'24h'` (up to 24 hours). It is a maximum. When absent, OpenAI's default applies: `24h`, or `in_memory` for organizations with zero data retention. gpt-5.5 and later accept only `'24h'`; the adapter does not check the model. OpenAI's SDK marks `prompt_cache_retention` deprecated in favour of `prompt_cache_options.ttl`, a minimum lifetime for gpt-5.6 and later that this adapter does not send; the two are independent, and retention remains the only choice for older models.
+
+**Cache key.** `promptCacheKey` is sent as `prompt_cache_key`. Requests with the same prefix and key go to the same cache, which raises the hit rate. Keep each key under about 15 requests per minute; above that, requests spread over more machines and hit less often. The key is a constructor option, so use one instance per tenant:
+
+```ts
+const llmFor = (tenantId: string) =>
+  new OpenAI('gpt-5.5', { promptCacheRetention: '24h', promptCacheKey: tenantId })
+```
 
 The price formula is in the [`types` README](https://github.com/noetaris-lab/harness-types#prompt-caching).
 
@@ -160,7 +171,7 @@ A deterministic test double for use in tests and demos without a real API key.
 - **`captureIO: true`** — `"llm.request"` carries the `messages`, `tools` and `system` passed to `invoke` as given (the mock does no translation) and `"llm.response"` carries the returned response as `output`.
 - **`latencyMs`** — waits that long before answering. The wait listens to the call's `signal`, so a test can cut a slow call with `AbortSignal.timeout()` or `ctx.signal`.
 - **Abort** behaves as in the adapter: already aborted → rejects with `signal.reason` and emits nothing; aborted while waiting → `"llm.error"` with `signal.reason`, then rejects with it.
-- **`"llm.response"` `tokens`** are the `usage` of the returned response (`cacheRead` / `cacheWrite` only when that usage has them).
+- **`"llm.response"` `tokens`** are the `usage` of the returned response (`cacheRead` / `cacheWrite` / `cacheWriteByTtl` only when that usage has them).
 - **`lastMessages` and `lastOptions`** hold the messages and the options (`tools`, `signal`, `system`; not `telemetry`) of the last call. Both are set when the call starts, so they are there even when it fails:
 
 ```ts
