@@ -27,8 +27,9 @@ export interface OpenAIOptions {
    */
   temperature?: number
   /**
-   * Maximum number of tokens to generate.
-   * When absent, the provider default applies.
+   * Maximum number of tokens to generate, reasoning tokens included. Sent as
+   * `max_completion_tokens`, which every Chat Completions model accepts; gpt-5.6 and the
+   * reasoning models reject the older `max_tokens`. When absent, the provider default applies.
    */
   maxTokens?: number
   /**
@@ -315,7 +316,7 @@ export class OpenAI implements LLM, ObserverAware {
         messages: translatedMessages as OpenAISDK.Chat.Completions.ChatCompletionMessageParam[],
         ...(translatedTools !== undefined ? { tools: translatedTools as OpenAISDK.Chat.Completions.ChatCompletionTool[] } : {}),
         ...(this.options?.temperature !== undefined ? { temperature: this.options.temperature } : {}),
-        ...(this.options?.maxTokens !== undefined ? { max_tokens: this.options.maxTokens } : {}),
+        ...(this.options?.maxTokens !== undefined ? { max_completion_tokens: this.options.maxTokens } : {}),
         ...(this.options?.topP !== undefined ? { top_p: this.options.topP } : {}),
         ...(this.options?.seed !== undefined ? { seed: this.options.seed } : {}),
         ...(this.options?.promptCacheRetention !== undefined ? { prompt_cache_retention: this.options.promptCacheRetention } : {}),

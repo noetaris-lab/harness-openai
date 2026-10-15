@@ -326,7 +326,7 @@ describe('OpenAI', () => {
       // assert
       const callArg = mockCreate.mock.calls[0]?.[0] as Record<string, unknown>
       expect(callArg).not.toHaveProperty('temperature')
-      expect(callArg).not.toHaveProperty('max_tokens')
+      expect(callArg).not.toHaveProperty('max_completion_tokens')
       expect(callArg).not.toHaveProperty('top_p')
       expect(callArg).not.toHaveProperty('seed')
     })
@@ -347,7 +347,7 @@ describe('OpenAI', () => {
       expect(callArg).toMatchObject({ temperature: 0.3 })
     })
 
-    it('forwards maxTokens as max_tokens when set', async () => {
+    it('forwards maxTokens as max_completion_tokens when set', async () => {
       // arrange
       const adapter = new OpenAI('gpt-4o-mini', { maxTokens: 512 })
 
@@ -356,7 +356,8 @@ describe('OpenAI', () => {
 
       // assert
       const callArg = mockCreate.mock.calls[0]?.[0] as Record<string, unknown>
-      expect(callArg).toMatchObject({ max_tokens: 512 })
+      expect(callArg).toMatchObject({ max_completion_tokens: 512 })
+      expect(callArg).not.toHaveProperty('max_tokens')
       expect(callArg).not.toHaveProperty('maxTokens')
     })
 
@@ -394,7 +395,7 @@ describe('OpenAI', () => {
 
       // assert
       const callArg = mockCreate.mock.calls[0]?.[0] as Record<string, unknown>
-      expect(callArg).toMatchObject({ temperature: 0.7, max_tokens: 200, top_p: 0.95, seed: 99 })
+      expect(callArg).toMatchObject({ temperature: 0.7, max_completion_tokens: 200, top_p: 0.95, seed: 99 })
     })
 
   })
@@ -411,7 +412,7 @@ describe('OpenAI', () => {
       // assert
       const callArg = mockCreate.mock.calls[0]?.[0] as Record<string, unknown>
       expect(callArg).not.toHaveProperty('temperature')
-      expect(callArg).not.toHaveProperty('max_tokens')
+      expect(callArg).not.toHaveProperty('max_completion_tokens')
       expect(callArg).not.toHaveProperty('top_p')
       expect(callArg).not.toHaveProperty('seed')
     })
