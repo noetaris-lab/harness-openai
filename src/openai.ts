@@ -205,10 +205,10 @@ function translateTools(tools: Tool[]): OpenAITool[] {
   }))
 }
 
-function mapFinishReason(finishReason: string): LLMResponse['stopReason'] {
-  if (finishReason === 'stop') return 'end'
+function mapFinishReason(finishReason: string | null): LLMResponse['stopReason'] {
   if (finishReason === 'tool_calls') return 'tool_use'
   if (finishReason === 'length') return 'max_tokens'
+  if (finishReason === 'content_filter') return 'refusal'
   return 'end'
 }
 
@@ -220,7 +220,7 @@ function parseToolCallInput(args: string): unknown {
   }
 }
 
-function normalizeResponse(response: { choices: Array<{ message: { content: string | null; tool_calls?: OpenAIToolCall[] }; finish_reason: string }>; usage: { prompt_tokens: number; completion_tokens: number } }): Omit<LLMResponse, 'usage'> {
+function normalizeResponse(response: { choices: Array<{ message: { content: string | null; tool_calls?: OpenAIToolCall[] }; finish_reason: string | null }>; usage: { prompt_tokens: number; completion_tokens: number } }): Omit<LLMResponse, 'usage'> {
   const choice = response.choices[0]
   if (choice === undefined) {
     throw new Error('OpenAI response contained no choices')
@@ -237,6 +237,7 @@ function normalizeResponse(response: { choices: Array<{ message: { content: stri
     text,
     toolCalls,
     stopReason: mapFinishReason(choice.finish_reason),
+    ...(choice.finish_reason !== null ? { providerStopReason: choice.finish_reason } : {}),
   }
 }
 
@@ -353,7 +354,7 @@ export class OpenAI implements LLM, ObserverAware {
             content: firstChoice.message.content,
             ...(toolCallsForNormalize !== undefined ? { tool_calls: toolCallsForNormalize } : {}),
           },
-          finish_reason: firstChoice.finish_reason ?? 'stop',
+          finish_reason: firstChoice.finish_reason ?? null,
         }],
         usage: {
           prompt_tokens: response.usage?.prompt_tokens ?? 0,

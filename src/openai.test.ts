@@ -167,6 +167,37 @@ describe('OpenAI', () => {
 
   describe('Group 3: Response normalization (OpenAI → LLMResponse)', () => {
 
+    it.each([
+      ['stop', 'end'],
+      ['length', 'max_tokens'],
+      ['tool_calls', 'tool_use'],
+      ['content_filter', 'refusal'],
+      ['function_call', 'end'],
+      ['some_future_reason', 'end'],
+    ])('maps finish_reason "%s" to stopReason "%s" and keeps the raw value', async (raw, expected) => {
+      mockCreate.mockResolvedValue({
+        choices: [{ message: { role: 'assistant', content: '', tool_calls: undefined }, finish_reason: raw }],
+        usage: { prompt_tokens: 5, completion_tokens: 0 },
+      })
+
+      const result = await new OpenAI('gpt-4o').invoke([{ role: 'user', content: 'hi' }])
+
+      expect(result.stopReason).toBe(expected)
+      expect(result.providerStopReason).toBe(raw)
+    })
+
+    it('omits providerStopReason when finish_reason is null', async () => {
+      mockCreate.mockResolvedValue({
+        choices: [{ message: { role: 'assistant', content: 'ok', tool_calls: undefined }, finish_reason: null }],
+        usage: { prompt_tokens: 5, completion_tokens: 1 },
+      })
+
+      const result = await new OpenAI('gpt-4o').invoke([{ role: 'user', content: 'hi' }])
+
+      expect(result.stopReason).toBe('end')
+      expect(result).not.toHaveProperty('providerStopReason')
+    })
+
     it('normalizes tool_calls response with stopReason tool_use and parsed input', async () => {
       // arrange
       mockCreate.mockResolvedValue({
@@ -197,21 +228,6 @@ describe('OpenAI', () => {
 
       // assert
       expect(result.stopReason).toBe('max_tokens')
-    })
-
-    it('maps unrecognized finish_reason to stopReason "end"', async () => {
-      // arrange
-      mockCreate.mockResolvedValue({
-        choices: [{ message: { role: 'assistant', content: 'filtered', tool_calls: undefined }, finish_reason: 'content_filter' }],
-        usage: { prompt_tokens: 10, completion_tokens: 3 },
-      })
-      const adapter = new OpenAI('gpt-4o')
-
-      // act
-      const result = await adapter.invoke([{ role: 'user', content: 'test' }])
-
-      // assert
-      expect(result.stopReason).toBe('end')
     })
 
     it('parses valid JSON arguments string to object in ToolCall.input', async () => {

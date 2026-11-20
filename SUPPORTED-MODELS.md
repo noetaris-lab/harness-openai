@@ -64,7 +64,6 @@ Not on the test account, so not run: `gpt-3.5-turbo`, `gpt-4`, `gpt-4-turbo`, `g
 |----|-----|------------|------------|
 | O1 | Chat Completions cannot call tools on gpt-5.6+ / gpt-6.x with reasoning on; pro and codex models are Responses-only | gpt-5.6+, gpt-6.x, `*-pro`, `*-codex` | harness-openai#4 |
 | O2 | No `reasoningEffort` option. `'none'` would unblock tools on gpt-5.6-*, gpt-6-sol, gpt-6-luna, gpt-6.1-terra until O1 lands | same | harness-openai#4 |
-| O5 | Unknown provider stop reasons (refusal, safety, content filter, malformed call) are reported as `'end'` | all | harness-types#13 |
 | O6 | No reasoning token count or reasoning text on `LLMResponse` | all | harness-types#14 |
 
 ## Sources
