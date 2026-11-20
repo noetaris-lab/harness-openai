@@ -22,7 +22,7 @@ pnpm add @noetaris/harness @noetaris/harness-types @noetaris/harness-openai-mode
 the context window that populates `contextWindowSize` on responses and usage events, and whether
 the model accepts cache breakpoints.
 
-Requires Node.js ≥ 22, `@noetaris/harness` 0.7.0 or later (the provider request runs inside `TelemetryContext.within`), `@noetaris/harness-types` 0.9.0 or later, and `@noetaris/harness-openai-models` 0.2.0 or later. The adapter uses the `openai` SDK 7.32 or later.
+Requires Node.js ≥ 22, `@noetaris/harness` 0.7.0 or later (the provider request runs inside `TelemetryContext.within`), `@noetaris/harness-types` 0.12.0 or later, and `@noetaris/harness-openai-models` 0.2.2 or later. The adapter uses the `openai` SDK 7.32 or later.
 
 ## Usage
 
