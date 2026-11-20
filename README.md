@@ -68,7 +68,7 @@ new OpenAI(model: string, options?: OpenAIOptions)
 Implements `LLM` and `ObserverAware`. `OpenAIOptions` accepts `apiKey`, `maxRetries` (see [Retries](#retries)) and the
 generation parameters `temperature`, `maxTokens`, `topP`, and `reasoningEffort` (see
 [Reasoning and tool calls](#reasoning-and-tool-calls)), `captureIO` (below), and
-`promptCacheRetention` and `promptCacheKey` (see [Prompt caching](#prompt-caching)).
+`cacheTtl`, `promptCacheRetention` and `promptCacheKey` (see [Prompt caching](#prompt-caching)).
 `maxTokens` is sent as `max_output_tokens` (reasoning tokens included). `temperature` and `topP`
 are sent as given; many reasoning models reject them with a 400.
 
@@ -164,10 +164,16 @@ await llm.invoke(messages, {
 - `usage.cacheReadTokens` is always present: the `cached_tokens` OpenAI reports, or `0` when it reports none.
 - `usage.cacheWriteTokens` is OpenAI's `cache_write_tokens`, present only on models that get cache breakpoints (see above). Older models always send `0`, even when they write the cache, so there it is absent: the number of tokens written is unknown, not `0`.
 - `usage.inputTokens` is OpenAI's `input_tokens`, which already includes the cached tokens. Both cache counts are parts of it.
-- `usage.cacheWriteTokensByTtl` is `{ '30m': cacheWriteTokens }` when OpenAI reports writes (gpt-5.6 and later; 30 minutes is the only cache TTL there), and absent otherwise.
+- `usage.cacheWriteTokensByTtl` splits `cacheWriteTokens` by TTL, with the keys `'30m'` and `'12h'`. It comes from OpenAI's `cache_write_tokens_details` (`ttl_30m_tokens`, `ttl_12h_tokens`), with zero entries left out, so no writes give `{}`. When OpenAI sends no details, it is `{ '30m': cacheWriteTokens }`, OpenAI's default TTL. If the details do not add up to `cacheWriteTokens`, it is absent. It is also absent wherever `cacheWriteTokens` is.
 - The `"llm.response"` event carries the same numbers as `tokens.cacheRead` / `tokens.cacheWrite` / `tokens.cacheWriteByTtl`.
 
-**Retention.** `promptCacheRetention` sets how long OpenAI may keep the cached prefixes, sent as `prompt_cache_retention`: `'in_memory'` (about 5–10 minutes idle, at most 1 hour) or `'24h'` (up to 24 hours). It is a maximum. When absent, OpenAI's default applies: `24h`, or `in_memory` for organizations with zero data retention. gpt-5.5 and later accept only `'24h'`; the adapter does not check the model. OpenAI's SDK marks `prompt_cache_retention` deprecated in favour of `prompt_cache_options.ttl`, a minimum lifetime for gpt-5.6 and later that this adapter does not send; the two are independent, and retention remains the only choice for older models.
+**Cache TTL.** `cacheTtl` sets the minimum lifetime of every cache write in the request, sent as `prompt_cache_options.ttl`: `'30m'` (OpenAI's default) or `'12h'`. When absent, no `prompt_cache_options` is sent. Only gpt-5.6 and later take it. Like `cachePoint`, it is not sent to models known by name to be older (`acceptsCacheBreakpoints`), so there it has no effect. Writes made with it show up under `'12h'` in `usage.cacheWriteTokensByTtl`.
+
+```ts
+new OpenAI('gpt-5.6-terra', { cacheTtl: '12h' })
+```
+
+**Retention.** `promptCacheRetention` sets how long OpenAI may keep the cached prefixes, sent as `prompt_cache_retention`: `'in_memory'` (about 5–10 minutes idle, at most 1 hour) or `'24h'` (up to 24 hours). It is a maximum. When absent, OpenAI's default applies: `24h`, or `in_memory` for organizations with zero data retention. gpt-5.5 and later accept only `'24h'`; the adapter does not check the model. OpenAI's SDK marks `prompt_cache_retention` deprecated in favour of `prompt_cache_options.ttl` (`cacheTtl` above). `promptCacheRetention` still works and is still sent. The two are independent: retention is a maximum, the TTL a minimum, and both can be set. Retention remains the only choice for models before gpt-5.6.
 
 **Cache key.** `promptCacheKey` is sent as `prompt_cache_key`. Requests with the same prefix and key go to the same cache, which raises the hit rate. Keep each key under about 15 requests per minute; above that, requests spread over more machines and hit less often. On gpt-5.6, requests with different keys do not share cache entries (observed October 2026), so a per-tenant key also keeps tenants' cached prefixes apart. The key is a constructor option, so use one instance per tenant:
 

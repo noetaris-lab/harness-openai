@@ -11,9 +11,8 @@ const PROVIDER_NAME = 'openai'
 // ones it would silently drop the earliest, usually the system prompt's.
 const MAX_CACHE_POINTS = 3
 
-// The TTL of every cache write: the adapter sends no prompt_cache_options, and 30m is its
-// default and only ttl.
-const CACHE_WRITE_TTL = '30m'
+// OpenAI's default cache-write TTL: the label of every write when the response gives no split.
+const DEFAULT_CACHE_WRITE_TTL = '30m'
 
 const CACHE_BREAKPOINT = { mode: 'explicit' } as const
 
@@ -60,9 +59,20 @@ export interface OpenAIOptions {
    * 5–10 minutes idle, at most 1 hour) or `'24h'`. Sent as `prompt_cache_retention`. When absent,
    * OpenAI's default applies: `24h`, or `in_memory` for organizations with zero data retention.
    * Models from gpt-5.5 on accept only `'24h'`. OpenAI's SDK marks the field deprecated in favour
-   * of `prompt_cache_options.ttl` (a minimum lifetime, gpt-5.6 and later); the two are independent.
+   * of `prompt_cache_options.ttl` (a minimum lifetime, gpt-5.6 and later), set here by
+   * {@link OpenAIOptions.cacheTtl}. The old field still works; the two are independent and can be
+   * sent together.
    */
   promptCacheRetention?: 'in_memory' | '24h'
+  /**
+   * Minimum lifetime of every cache write in the request: `'30m'` (OpenAI's default) or `'12h'`.
+   * Sent as `prompt_cache_options.ttl`. When absent, no `prompt_cache_options` is sent.
+   * Only gpt-5.6 and later models take it. For models known to reject cache options (the same ones
+   * whose `cachePoint` is not sent, see `acceptsCacheBreakpoints` in
+   * `@noetaris/harness-openai-models`), it is not sent. Writes are reported per TTL in
+   * `usage.cacheWriteTokensByTtl`.
+   */
+  cacheTtl?: NonNullable<OpenAISDK.Responses.ResponseCreateParams.PromptCacheOptions['ttl']>
   /**
    * Routing key for OpenAI's prompt cache, sent as `prompt_cache_key`. Requests with the same
    * prefix and key go to the same cache. Keep each key under about 15 requests per minute.
@@ -101,6 +111,19 @@ type FunctionTool = {
   description: string
   parameters: Record<string, unknown>
   strict: false
+}
+
+type CacheWriteDetails = OpenAISDK.Responses.ResponseUsage.InputTokensDetails.CacheWriteTokensDetails
+
+// The writes per TTL label, zero entries left out. Without details every write has the default TTL.
+// A split that does not add up to the total is dropped (undefined): a wrong split is worse than none.
+function splitCacheWrites(total: number, details: CacheWriteDetails | undefined): Record<string, number> | undefined {
+  if (details === undefined) return { [DEFAULT_CACHE_WRITE_TTL]: total }
+  const split: Record<string, number> = {}
+  if (details.ttl_30m_tokens > 0) split['30m'] = details.ttl_30m_tokens
+  if (details.ttl_12h_tokens > 0) split['12h'] = details.ttl_12h_tokens
+  const sum = Object.values(split).reduce((a, b) => a + b, 0)
+  return sum === total ? split : undefined
 }
 
 function isSupportedImageType(mediaType: string): boolean {
@@ -395,6 +418,7 @@ export class OpenAI implements LLM, ObserverAware {
         ...(this.options?.reasoningEffort !== undefined ? { reasoning: { effort: this.options.reasoningEffort } } : {}),
         ...(this.options?.promptCacheRetention !== undefined ? { prompt_cache_retention: this.options.promptCacheRetention } : {}),
         ...(this.options?.promptCacheKey !== undefined ? { prompt_cache_key: this.options.promptCacheKey } : {}),
+        ...(breakpoints && this.options?.cacheTtl !== undefined ? { prompt_cache_options: { ttl: this.options.cacheTtl } } : {}),
       }
       const request = () => signal !== undefined
         ? this.client.responses.create(params, { signal })
@@ -410,6 +434,9 @@ export class OpenAI implements LLM, ObserverAware {
       const details = usage?.input_tokens_details
       // Models before gpt-5.6 always send 0 writes, even when they write the cache: unknown, not 0.
       const cacheWriteTokens = breakpoints ? details?.cache_write_tokens : undefined
+      const cacheWriteTokensByTtl = cacheWriteTokens !== undefined
+        ? splitCacheWrites(cacheWriteTokens, details?.cache_write_tokens_details)
+        : undefined
       // A part of output_tokens, not added to it.
       const reasoningTokens = usage?.output_tokens_details?.reasoning_tokens
 
@@ -421,9 +448,8 @@ export class OpenAI implements LLM, ObserverAware {
           ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
           cacheReadTokens: details?.cached_tokens ?? 0,
           // absent when OpenAI does not report writes: unknown, not 0
-          ...(cacheWriteTokens !== undefined
-            ? { cacheWriteTokens, cacheWriteTokensByTtl: { [CACHE_WRITE_TTL]: cacheWriteTokens } }
-            : {}),
+          ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+          ...(cacheWriteTokensByTtl !== undefined ? { cacheWriteTokensByTtl } : {}),
           ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
         },
       }

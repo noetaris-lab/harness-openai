@@ -48,7 +48,7 @@ Leave it unset for them.
 | `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano` | ✅ | |
 | `gpt-5.5` | ✅ | Rejects `temperature` |
 | `chat-latest` | ✅ | Rejects `temperature`. A `cachePoint` is not sent, since the model rejects it. No context window |
-| `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna` | ✅ | Rejects `temperature` |
+| `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna` | ✅ | Rejects `temperature`. `cacheTtl: '12h'` checked on gpt-5.6-terra (2026-11-20): the write is reported under `'12h'`, and the repeat call reads it from cache |
 | `gpt-6-sol`, `gpt-6-luna` | ✅ | Rejects `temperature` |
 | `gpt-6.1-terra` | ✅ | Rejects `temperature` |
 | `gpt-6-astra`, `gpt-6.1-sol` | ✅ | Rejects `temperature` and `reasoningEffort: 'none'` |

@@ -189,7 +189,7 @@ describe('OpenAI — cancellation', () => {
 
 describe('OpenAI — usage and cache counts', () => {
 
-  it('maps cached and cache-write tokens as parts of input_tokens, the writes under the 30m TTL', async () => {
+  it('maps cached and cache-write tokens as parts of input_tokens, the writes under the 30m TTL when no details are sent', async () => {
     mockCreate.mockResolvedValue(stopResponse({
       input_tokens: 100,
       output_tokens: 5,
@@ -227,6 +227,70 @@ describe('OpenAI — usage and cache counts', () => {
     const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
 
     expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, cacheWriteTokensByTtl: { '30m': 0 } })
+  })
+
+  it('splits the cache writes by TTL from cache_write_tokens_details', async () => {
+    mockCreate.mockResolvedValue(stopResponse({
+      input_tokens: 100,
+      output_tokens: 5,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 50, cache_write_tokens_details: { ttl_30m_tokens: 20, ttl_12h_tokens: 30 } },
+    }))
+    const rec = recordingObserver()
+
+    const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer) })
+
+    expect(result.usage).toEqual({ inputTokens: 100, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 50, cacheWriteTokensByTtl: { '30m': 20, '12h': 30 } })
+    expect(rec.response().tokens).toHaveProperty('cacheWriteByTtl', { '30m': 20, '12h': 30 })
+  })
+
+  it('leaves zero entries out of the TTL split', async () => {
+    mockCreate.mockResolvedValue(stopResponse({
+      input_tokens: 100,
+      output_tokens: 5,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 40, cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 40 } },
+    }))
+
+    const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(result.usage.cacheWriteTokensByTtl).toEqual({ '12h': 40 })
+  })
+
+  it('reports an empty TTL split when the details show no writes', async () => {
+    mockCreate.mockResolvedValue(stopResponse({
+      input_tokens: 10,
+      output_tokens: 5,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0, cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 } },
+    }))
+
+    const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(result.usage.cacheWriteTokens).toBe(0)
+    expect(result.usage.cacheWriteTokensByTtl).toEqual({})
+  })
+
+  it('reports no TTL split when the details do not add up to cache_write_tokens', async () => {
+    mockCreate.mockResolvedValue(stopResponse({
+      input_tokens: 100,
+      output_tokens: 5,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 50, cache_write_tokens_details: { ttl_30m_tokens: 10, ttl_12h_tokens: 30 } },
+    }))
+
+    const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(result.usage.cacheWriteTokens).toBe(50)
+    expect(result.usage).not.toHaveProperty('cacheWriteTokensByTtl')
+  })
+
+  it('reports no TTL split for a model known to predate gpt-5.6, even with details', async () => {
+    mockCreate.mockResolvedValue(stopResponse({
+      input_tokens: 100,
+      output_tokens: 5,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0, cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 } },
+    }))
+
+    const result = await new OpenAI(OLD_MODEL).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(result.usage).not.toHaveProperty('cacheWriteTokensByTtl')
   })
 
   it('reports no cache-write count for a model known to predate gpt-5.6, which always sends 0', async () => {
@@ -320,6 +384,31 @@ describe('OpenAI — prompt cache options', () => {
     await new OpenAI(MODEL, options).invoke([{ role: 'user', content: 'hi' }])
 
     expect(params().prompt_cache_retention).toBe('1h')
+  })
+
+  it('sends cacheTtl as prompt_cache_options.ttl', async () => {
+    await new OpenAI(MODEL, { cacheTtl: '12h' }).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(params().prompt_cache_options).toEqual({ ttl: '12h' })
+  })
+
+  it('sends no prompt_cache_options when cacheTtl is unset', async () => {
+    await new OpenAI(MODEL, { promptCacheRetention: '24h' }).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(params()).not.toHaveProperty('prompt_cache_options')
+  })
+
+  it('sends cacheTtl and promptCacheRetention side by side', async () => {
+    await new OpenAI(MODEL, { cacheTtl: '30m', promptCacheRetention: '24h' }).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(params().prompt_cache_options).toEqual({ ttl: '30m' })
+    expect(params().prompt_cache_retention).toBe('24h')
+  })
+
+  it('does not send cacheTtl to a model known to reject cache options', async () => {
+    await new OpenAI(OLD_MODEL, { cacheTtl: '12h' }).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(params()).not.toHaveProperty('prompt_cache_options')
   })
 
   it('sends neither key when neither option is set', async () => {
