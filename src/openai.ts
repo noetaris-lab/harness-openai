@@ -22,6 +22,12 @@ export interface OpenAIOptions {
   /** OpenAI API key. Defaults to the `OPENAI_API_KEY` environment variable. */
   apiKey?: string
   /**
+   * How many times the OpenAI SDK retries a failed request (connection errors, 408, 409, 429
+   * and 5xx), passed to the SDK client as `maxRetries`. `0` turns retries off, for a caller that
+   * owns its own retry policy. When absent, the SDK default applies (2 retries).
+   */
+  maxRetries?: number
+  /**
    * Sampling temperature in [0, 2]. Higher values produce more random output. Sent as given;
    * many reasoning models reject it. When absent, the provider default applies.
    */
@@ -327,7 +333,10 @@ export class OpenAI implements LLM, ObserverAware {
   constructor(model: string, options?: OpenAIOptions) {
     this.model = model
     this.options = options
-    this.client = new OpenAISDK({ apiKey: options?.apiKey })
+    this.client = new OpenAISDK({
+      apiKey: options?.apiKey,
+      ...(options?.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+    })
   }
 
   withTelemetry(tc: TelemetryContext): LLM {
