@@ -22,26 +22,25 @@ export interface OpenAIOptions {
   /** OpenAI API key. Defaults to the `OPENAI_API_KEY` environment variable. */
   apiKey?: string
   /**
-   * Sampling temperature in [0, 2]. Higher values produce more random output.
-   * When absent, the provider default applies.
+   * Sampling temperature in [0, 2]. Higher values produce more random output. Sent as given;
+   * many reasoning models reject it. When absent, the provider default applies.
    */
   temperature?: number
   /**
    * Maximum number of tokens to generate, reasoning tokens included. Sent as
-   * `max_completion_tokens`, which every Chat Completions model accepts; gpt-5.6 and the
-   * reasoning models reject the older `max_tokens`. When absent, the provider default applies.
+   * `max_output_tokens`. When absent, the provider default applies.
    */
   maxTokens?: number
   /**
-   * Top-p nucleus sampling probability.
+   * Top-p nucleus sampling probability. Sent as `top_p`; many reasoning models reject it.
    * When absent, the provider default applies.
    */
   topP?: number
   /**
-   * Random seed for deterministic sampling.
-   * When absent, the provider default applies (non-deterministic).
+   * How much the model reasons before it answers. Sent as `reasoning.effort`. The model decides
+   * which values it accepts. When absent, the model's default applies.
    */
-  seed?: number
+  reasoningEffort?: NonNullable<OpenAISDK.ReasoningEffort>
   /**
    * Put the prompt (the `messages` and `tools` passed to `invoke`, not the translated
    * provider payload) on the `"llm.request"` event and the normalised response (`output`)
@@ -66,58 +65,37 @@ export interface OpenAIOptions {
   promptCacheKey?: string
 }
 
-type OpenAIToolCall = {
-  id: string
-  type: 'function'
-  function: {
-    name: string
-    arguments: string
-  }
-}
-
-type OpenAITool = {
-  type: 'function'
-  function: {
-    name: string
-    description: string
-    parameters: Record<string, unknown>
-  }
-}
-
 const SUPPORTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const
 
-type OpenAICacheBreakpoint = { prompt_cache_breakpoint?: typeof CACHE_BREAKPOINT }
+// Reasoning items come back encrypted only when asked for; with store: false they are the only copy.
+const INCLUDE = ['reasoning.encrypted_content'] as const
 
-type OpenAITextPart = { type: 'text'; text: string } & OpenAICacheBreakpoint
+type CacheBreakpoint = { prompt_cache_breakpoint?: typeof CACHE_BREAKPOINT }
 
-type OpenAIUserContentPart =
-  | OpenAITextPart
-  | ({ type: 'image_url'; image_url: { url: string } } & OpenAICacheBreakpoint)
+type InputText = { type: 'input_text'; text: string } & CacheBreakpoint
 
-type OpenAIUserMessage = {
-  role: 'user'
-  content: string | OpenAIUserContentPart[]
+type InputImage = { type: 'input_image'; image_url: string; detail: 'auto' } & CacheBreakpoint
+
+type ReasoningSummary = { type: 'summary_text'; text: string }
+
+// A reasoning item as it is kept on a tool call and sent back: no id, which the API does not need.
+type ReasoningInput = { type: 'reasoning'; summary: ReasoningSummary[]; encrypted_content: string }
+
+type InputItem =
+  | { role: 'developer'; content: string | InputText[] }
+  | { role: 'user'; content: string | Array<InputText | InputImage> }
+  | { role: 'assistant'; content: string }
+  | { type: 'function_call'; call_id: string; name: string; arguments: string }
+  | { type: 'function_call_output'; call_id: string; output: string }
+  | ReasoningInput
+
+type FunctionTool = {
+  type: 'function'
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  strict: false
 }
-
-type OpenAIAssistantMessage = {
-  role: 'assistant'
-  content: string | null
-  tool_calls?: OpenAIToolCall[]
-}
-
-type OpenAIToolMessage = {
-  role: 'tool'
-  tool_call_id: string
-  content: string
-}
-
-// OpenAI's guidance: with o1 models and newer, developer messages replace system messages.
-type OpenAIDeveloperMessage = {
-  role: 'developer'
-  content: string | OpenAITextPart[]
-}
-
-type OpenAIMessage = OpenAIDeveloperMessage | OpenAIUserMessage | OpenAIAssistantMessage | OpenAIToolMessage
 
 function isSupportedImageType(mediaType: string): boolean {
   // as: includes() on a readonly tuple of literals only accepts those literals; mediaType is any string
@@ -125,19 +103,19 @@ function isSupportedImageType(mediaType: string): boolean {
 }
 
 // the breakpoint key only on a marked block, and only when the model accepts it
-function breakpointFor(block: ContentBlock, breakpoints: boolean): OpenAICacheBreakpoint {
+function breakpointFor(block: ContentBlock, breakpoints: boolean): CacheBreakpoint {
   return breakpoints && block.cachePoint === true ? { prompt_cache_breakpoint: CACHE_BREAKPOINT } : {}
 }
 
-function translateTextBlock(block: TextBlock, breakpoints: boolean): OpenAITextPart {
-  return { type: 'text', text: block.text, ...breakpointFor(block, breakpoints) }
+function translateTextBlock(block: TextBlock, breakpoints: boolean): InputText {
+  return { type: 'input_text', text: block.text, ...breakpointFor(block, breakpoints) }
 }
 
-// string in, string out; a block array maps to a new array of OpenAI content parts
-function translateUserContent(content: string | ContentBlock[], breakpoints: boolean): string | OpenAIUserContentPart[] {
+// string in, string out; a block array maps to a new array of input parts
+function translateUserContent(content: string | ContentBlock[], breakpoints: boolean): string | Array<InputText | InputImage> {
   if (typeof content === 'string') return content
 
-  return content.map((block): OpenAIUserContentPart => {
+  return content.map((block): InputText | InputImage => {
     if (block.type === 'text') return translateTextBlock(block, breakpoints)
 
     if (!isSupportedImageType(block.mediaType)) {
@@ -146,14 +124,16 @@ function translateUserContent(content: string | ContentBlock[], breakpoints: boo
       )
     }
     return {
-      type: 'image_url',
-      image_url: { url: `data:${block.mediaType};base64,${block.data}` },
+      type: 'input_image',
+      image_url: `data:${block.mediaType};base64,${block.data}`,
+      detail: 'auto',
       ...breakpointFor(block, breakpoints),
     }
   })
 }
 
-function translateSystem(system: string | TextBlock[], breakpoints: boolean): OpenAIDeveloperMessage {
+// A developer item, not `instructions`: only an input item can hold a cache breakpoint.
+function translateSystem(system: string | TextBlock[], breakpoints: boolean): InputItem {
   return {
     role: 'developer',
     content: typeof system === 'string' ? system : system.map((block) => translateTextBlock(block, breakpoints)),
@@ -168,48 +148,72 @@ function countCachePoints(messages: Message[], system: string | TextBlock[] | un
   return blocks.filter((b) => b.cachePoint === true).length
 }
 
-function translateMessages(messages: Message[], breakpoints: boolean): OpenAIMessage[] {
-  return messages.map((msg): OpenAIMessage => {
-    if (msg.role === 'user') {
-      return { role: 'user', content: translateUserContent(msg.content, breakpoints) }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+// Fresh copies of the reasoning items stored on a tool call. Stored data may be old or edited, so
+// anything that is not a reasoning item with encrypted content is skipped.
+function readReasoningItems(call: ToolCall): ReasoningInput[] {
+  const state = call.providerState?.openai
+  if (!isRecord(state) || !Array.isArray(state['items'])) return []
+  const items: ReasoningInput[] = []
+  for (const item of state['items']) {
+    const copy = isRecord(item) ? copyReasoningItem(item) : undefined
+    if (copy !== undefined) items.push(copy)
+  }
+  return items
+}
+
+// Fresh copies of a reasoning item's summary parts; anything else in the list is skipped.
+function summaryParts(item: Record<string, unknown>): ReasoningSummary[] {
+  const summary = Array.isArray(item['summary']) ? item['summary'] : []
+  return summary
+    .filter((part): part is ReasoningSummary => isRecord(part) && part['type'] === 'summary_text' && typeof part['text'] === 'string')
+    .map((part) => ({ type: 'summary_text', text: part.text }))
+}
+
+// A plain-JSON copy of a reasoning item (from the response or from stored state), or undefined
+// when it has no encrypted content to send back.
+function copyReasoningItem(item: Record<string, unknown>): ReasoningInput | undefined {
+  if (item['type'] !== 'reasoning' || typeof item['encrypted_content'] !== 'string') return undefined
+  return { type: 'reasoning', summary: summaryParts(item), encrypted_content: item['encrypted_content'] }
+}
+
+// An assistant turn with tool calls becomes: the first call's reasoning items, the text, then
+// each call, with any later call's items right before it.
+function translateAssistant(msg: { content?: string; toolCalls?: ToolCall[] }): InputItem[] {
+  const calls = msg.toolCalls ?? []
+  if (calls.length === 0) return [{ role: 'assistant', content: msg.content ?? '' }]
+
+  const items: InputItem[] = []
+  calls.forEach((call, i) => {
+    items.push(...readReasoningItems(call))
+    if (i === 0 && msg.content !== undefined && msg.content !== '') {
+      items.push({ role: 'assistant', content: msg.content })
     }
-    if (msg.role === 'assistant') {
-      if (msg.toolCalls && msg.toolCalls.length > 0) {
-        const toolCalls: OpenAIToolCall[] = msg.toolCalls.map((tc) => ({
-          id: tc.id,
-          type: 'function',
-          function: { name: tc.name, arguments: JSON.stringify(tc.input) },
-        }))
-        const result: OpenAIAssistantMessage = {
-          role: 'assistant',
-          content: msg.content ?? null,
-          tool_calls: toolCalls,
-        }
-        return result
-      }
-      return { role: 'assistant', content: msg.content ?? '' }
-    }
-    // role === 'tool'
-    return { role: 'tool', tool_call_id: msg.toolCallId, content: msg.content }
+    items.push({ type: 'function_call', call_id: call.id, name: call.name, arguments: JSON.stringify(call.input) })
+  })
+  return items
+}
+
+function translateMessages(messages: Message[], breakpoints: boolean): InputItem[] {
+  return messages.flatMap((msg): InputItem[] => {
+    if (msg.role === 'user') return [{ role: 'user', content: translateUserContent(msg.content, breakpoints) }]
+    if (msg.role === 'assistant') return translateAssistant(msg)
+    return [{ type: 'function_call_output', call_id: msg.toolCallId, output: msg.content }]
   })
 }
 
-function translateTools(tools: Tool[]): OpenAITool[] {
+// strict: false keeps the schema as given; without it OpenAI picks the mode from the schema.
+function translateTools(tools: Tool[]): FunctionTool[] {
   return tools.map((t) => ({
     type: 'function',
-    function: {
-      name: t.name,
-      description: t.description,
-      parameters: t.inputSchema,
-    },
+    name: t.name,
+    description: t.description,
+    parameters: t.inputSchema,
+    strict: false,
   }))
-}
-
-function mapFinishReason(finishReason: string | null): LLMResponse['stopReason'] {
-  if (finishReason === 'tool_calls') return 'tool_use'
-  if (finishReason === 'length') return 'max_tokens'
-  if (finishReason === 'content_filter') return 'refusal'
-  return 'end'
 }
 
 function parseToolCallInput(args: string): unknown {
@@ -220,29 +224,86 @@ function parseToolCallInput(args: string): unknown {
   }
 }
 
-function normalizeResponse(response: { choices: Array<{ message: { content: string | null; tool_calls?: OpenAIToolCall[] }; finish_reason: string | null }>; usage: { prompt_tokens: number; completion_tokens: number } }): Omit<LLMResponse, 'usage'> {
-  const choice = response.choices[0]
-  if (choice === undefined) {
-    throw new Error('OpenAI response contained no choices')
+type ResponseShape = {
+  status?: string | undefined
+  incomplete_details?: { reason?: string | undefined } | null | undefined
+  error?: { code?: string | null | undefined; message?: string | undefined } | null | undefined
+  output: ReadonlyArray<unknown>
+}
+
+// The raw stop value: the incomplete reason when there is one, else the status.
+function rawStopReason(response: ResponseShape): string | undefined {
+  return response.incomplete_details?.reason ?? response.status
+}
+
+function mapStopReason(response: ResponseShape, hasCalls: boolean, refused: boolean): LLMResponse['stopReason'] {
+  if (response.status === 'incomplete') {
+    const reason = response.incomplete_details?.reason
+    if (reason === 'max_output_tokens') return 'max_tokens'
+    if (reason === 'content_filter') return 'refusal'
+    return 'end'
+  }
+  if (refused) return 'refusal'
+  return hasCalls ? 'tool_use' : 'end'
+}
+
+function normalizeResponse(response: ResponseShape): Omit<LLMResponse, 'usage'> {
+  if (response.status === 'failed') {
+    const code = response.error?.code ?? 'unknown_error'
+    throw new Error(`OpenAI response failed: ${code}: ${response.error?.message ?? 'no message'}`)
   }
 
-  const text = choice.message.content ?? ''
-  const toolCalls: ToolCall[] = (choice.message.tool_calls ?? []).map((tc) => ({
-    id: tc.id,
-    name: tc.function.name,
-    input: parseToolCallInput(tc.function.arguments),
-  }))
+  let text = ''
+  let refused = false
+  const summaries: string[] = []
+  const toolCalls: ToolCall[] = []
+  // reasoning items seen since the last function_call; they go on the next one
+  let pending: ReasoningInput[] = []
 
+  for (const item of response.output) {
+    if (!isRecord(item)) continue
+    if (item['type'] === 'reasoning') {
+      const copy = copyReasoningItem(item)
+      if (copy !== undefined) pending.push(copy)
+      summaries.push(...summaryParts(item).map((part) => part.text))
+    } else if (item['type'] === 'message' && Array.isArray(item['content'])) {
+      for (const part of item['content']) {
+        if (!isRecord(part)) continue
+        if (part['type'] === 'output_text' && typeof part['text'] === 'string') text += part['text']
+        if (part['type'] === 'refusal' && typeof part['refusal'] === 'string') {
+          text += part['refusal']
+          refused = true
+        }
+      }
+    } else if (item['type'] === 'function_call') {
+      toolCalls.push({
+        id: String(item['call_id']),
+        name: String(item['name']),
+        input: parseToolCallInput(String(item['arguments'])),
+        ...(pending.length > 0 ? { providerState: { openai: { items: pending } } } : {}),
+      })
+      pending = []
+    }
+  }
+
+  const stopReason = mapStopReason(response, toolCalls.length > 0, refused)
+  const providerStopReason = rawStopReason(response)
   return {
     text,
-    toolCalls,
-    stopReason: mapFinishReason(choice.finish_reason),
-    ...(choice.finish_reason !== null ? { providerStopReason: choice.finish_reason } : {}),
+    ...(summaries.length > 0 ? { reasoning: summaries.join('\n\n') } : {}),
+    // a cut-off reply may hold a partial call; only a complete reply returns calls
+    toolCalls: stopReason === 'tool_use' ? toolCalls : [],
+    stopReason,
+    ...(providerStopReason !== undefined ? { providerStopReason } : {}),
   }
 }
 
 /**
- * {@link LLM} adapter for the OpenAI Chat Completions API.
+ * {@link LLM} adapter for the OpenAI Responses API.
+ *
+ * Sends `store: false`, so OpenAI keeps no copy of the response. Reasoning items come back
+ * encrypted and go on the next tool call as `providerState.openai`; the adapter sends them
+ * back with that call.
  *
  * Implements {@link ObserverAware} — emits an `'llm.response'` event with an
  * `LLMUsageEvent` payload after each successful invocation, or an `'llm.error'` event
@@ -289,7 +350,7 @@ export class OpenAI implements LLM, ObserverAware {
         )
       }
     }
-    const translatedMessages = [
+    const input: InputItem[] = [
       ...(system !== undefined ? [translateSystem(system, breakpoints)] : []),
       ...translateMessages(messages, breakpoints),
     ]
@@ -314,66 +375,40 @@ export class OpenAI implements LLM, ObserverAware {
     try {
       const params = {
         model: this.model,
-        messages: translatedMessages as OpenAISDK.Chat.Completions.ChatCompletionMessageParam[],
-        ...(translatedTools !== undefined ? { tools: translatedTools as OpenAISDK.Chat.Completions.ChatCompletionTool[] } : {}),
+        // as: our item types are a subset of the SDK's; reasoning items leave out the id it marks as required
+        input: input as unknown as OpenAISDK.Responses.ResponseInputItem[],
+        store: false,
+        include: [...INCLUDE],
+        ...(translatedTools !== undefined ? { tools: translatedTools } : {}),
         ...(this.options?.temperature !== undefined ? { temperature: this.options.temperature } : {}),
-        ...(this.options?.maxTokens !== undefined ? { max_completion_tokens: this.options.maxTokens } : {}),
+        ...(this.options?.maxTokens !== undefined ? { max_output_tokens: this.options.maxTokens } : {}),
         ...(this.options?.topP !== undefined ? { top_p: this.options.topP } : {}),
-        ...(this.options?.seed !== undefined ? { seed: this.options.seed } : {}),
+        ...(this.options?.reasoningEffort !== undefined ? { reasoning: { effort: this.options.reasoningEffort } } : {}),
         ...(this.options?.promptCacheRetention !== undefined ? { prompt_cache_retention: this.options.promptCacheRetention } : {}),
         ...(this.options?.promptCacheKey !== undefined ? { prompt_cache_key: this.options.promptCacheKey } : {}),
       }
       const request = () => signal !== undefined
-        ? this.client.chat.completions.create(params, { signal })
-        : this.client.chat.completions.create(params)
+        ? this.client.responses.create(params, { signal })
+        : this.client.responses.create(params)
       // The provider call runs inside the chat span's scope, so HTTP instrumentation nests under it.
       const response = tc !== undefined ? await tc.within('llm.request', { callId }, request) : await request()
 
-      if (response.choices.length === 0) {
-        throw new Error('OpenAI response contained no choices')
-      }
-
-      // noUncheckedIndexedAccess: we guard above so this is safe
-      const firstChoice = response.choices[0] as NonNullable<typeof response.choices[0]>
-
-      const rawToolCalls = firstChoice.message.tool_calls
-      const toolCallsForNormalize: OpenAIToolCall[] | undefined = rawToolCalls?.map((tc) => {
-        // as: SDK union type includes ChatCompletionMessageCustomToolCall which omits .function;
-        // all practical tool calls from chat.completions have .function populated
-        const sdkTc = tc as { id: string; function: { name: string; arguments: string } }
-        return {
-          id: sdkTc.id,
-          type: 'function' as const,
-          function: { name: sdkTc.function.name, arguments: sdkTc.function.arguments },
-        }
-      })
-
-      const normalized = normalizeResponse({
-        choices: [{
-          message: {
-            content: firstChoice.message.content,
-            ...(toolCallsForNormalize !== undefined ? { tool_calls: toolCallsForNormalize } : {}),
-          },
-          finish_reason: firstChoice.finish_reason ?? null,
-        }],
-        usage: {
-          prompt_tokens: response.usage?.prompt_tokens ?? 0,
-          completion_tokens: response.usage?.completion_tokens ?? 0,
-        },
-      })
+      const normalized = normalizeResponse(response)
 
       const contextWindowSize = getContextWindow(this.model)
-      // prompt_tokens is already the total; the cache counts are parts of it.
-      const details = response.usage?.prompt_tokens_details
-      const cacheWriteTokens = details?.cache_write_tokens
-      // A part of completion_tokens, not added to it.
-      const reasoningTokens = response.usage?.completion_tokens_details?.reasoning_tokens
+      const usage = response.usage
+      // input_tokens is already the total; the cache counts are parts of it.
+      const details = usage?.input_tokens_details
+      // Models before gpt-5.6 always send 0 writes, even when they write the cache: unknown, not 0.
+      const cacheWriteTokens = breakpoints ? details?.cache_write_tokens : undefined
+      // A part of output_tokens, not added to it.
+      const reasoningTokens = usage?.output_tokens_details?.reasoning_tokens
 
       result = {
         ...normalized,
         usage: {
-          inputTokens: response.usage?.prompt_tokens ?? 0,
-          outputTokens: response.usage?.completion_tokens ?? 0,
+          inputTokens: usage?.input_tokens ?? 0,
+          outputTokens: usage?.output_tokens ?? 0,
           ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
           cacheReadTokens: details?.cached_tokens ?? 0,
           // absent when OpenAI does not report writes: unknown, not 0

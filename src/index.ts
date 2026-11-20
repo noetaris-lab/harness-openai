@@ -1,5 +1,5 @@
 /**
- * `@noetaris/harness-openai` — OpenAI Chat Completions LLM adapter.
+ * `@noetaris/harness-openai` — OpenAI Responses API LLM adapter.
  *
  * @packageDocumentation
  */

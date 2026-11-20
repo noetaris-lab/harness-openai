@@ -6,7 +6,7 @@ const mockCreate = vi.fn()
 
 vi.mock('openai', () => {
   function MockOpenAISDK() {
-    return { chat: { completions: { create: mockCreate } } }
+    return { responses: { create: mockCreate } }
   }
   return { default: MockOpenAISDK }
 })
@@ -26,8 +26,10 @@ const passthroughWithin = <T>(_type: string, _payload: unknown, fn: () => Promis
 const messages: Message[] = [{ role: 'user', content: 'Hello' }]
 
 const minimalStopResponse = {
-  choices: [{ message: { content: 'Hello', tool_calls: [] }, finish_reason: 'stop' }],
-  usage: { prompt_tokens: 30, completion_tokens: 15 },
+  status: 'completed',
+  incomplete_details: null,
+  output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello', annotations: [] }] }],
+  usage: { input_tokens: 30, output_tokens: 15 },
 }
 
 beforeEach(() => {
@@ -43,10 +45,7 @@ describe('OpenAI — AdapterUsageF52', () => {
     it('returns contextWindowSize from getContextWindow for a known model ID; token counts correct', async () => {
       // arrange
       vi.mocked(getContextWindow).mockReturnValue(128000)
-      mockCreate.mockResolvedValue({
-        choices: [{ message: { content: 'Hello', tool_calls: [] }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 30, completion_tokens: 15 },
-      })
+      mockCreate.mockResolvedValue(minimalStopResponse)
       const observer = { onEvent: vi.fn() }
       const openai = new OpenAI('gpt-4o', { apiKey: 'test-key' })
 
@@ -68,8 +67,10 @@ describe('OpenAI — AdapterUsageF52', () => {
       // arrange
       vi.mocked(getContextWindow).mockReturnValue(undefined)
       mockCreate.mockResolvedValue({
-        choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 5, completion_tokens: 2 },
+        status: 'completed',
+        incomplete_details: null,
+        output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK', annotations: [] }] }],
+        usage: { input_tokens: 5, output_tokens: 2 },
       })
       const openai = new OpenAI('gpt-unknown-v99', { apiKey: 'test-key' })
 

@@ -4,13 +4,16 @@ import { MockOpenAI, MockOpenAIEmptyQueueError } from './mock-openai.js'
 import type { Observer, TelemetryContext } from '@noetaris/harness'
 
 const stopResponse = {
-  choices: [{ message: { role: 'assistant', content: 'ok', tool_calls: undefined }, finish_reason: 'stop' }],
-  usage: { prompt_tokens: 5, completion_tokens: 2 },
+  status: 'completed',
+  incomplete_details: null,
+  error: null,
+  output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }],
+  usage: { input_tokens: 5, output_tokens: 2 },
 }
 
 const mockCreate = vi.fn()
 vi.mock('openai', () => {
-  function MockOpenAISDK() { return { chat: { completions: { create: mockCreate } } } }
+  function MockOpenAISDK() { return { responses: { create: mockCreate } } }
   return { default: MockOpenAISDK }
 })
 
@@ -272,8 +275,8 @@ describe('MockOpenAI — llm.request scope and captureIO', () => {
 })
 
 describe('OpenAI — llm.error', () => {
-  it('emits llm.error when the response has no choices', async () => {
-    mockCreate.mockResolvedValue({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 0 } })
+  it('emits llm.error when the response status is failed', async () => {
+    mockCreate.mockResolvedValue({ ...stopResponse, status: 'failed', output: [], error: { code: 'server_error', message: 'boom' } })
     const rec = recordingObserver([])
     const llm = new OpenAI('gpt-4o', { apiKey: 'k' })
 

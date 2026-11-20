@@ -4,7 +4,7 @@ OpenAI adapter for [@noetaris/harness](../core).
 
 ## Overview
 
-`@noetaris/harness-openai` provides an `OpenAI` class that implements the `LLM` and `ObserverAware` interfaces from `@noetaris/harness`. It handles translation between the harness message format and the OpenAI `chat.completions.create` format, and emits telemetry events (token usage, model ID) through an attached `Observer`.
+`@noetaris/harness-openai` provides an `OpenAI` class that implements the `LLM` and `ObserverAware` interfaces from `@noetaris/harness`. It handles translation between the harness message format and the OpenAI Responses API (`responses.create`), and emits telemetry events (token usage, model ID) through an attached `Observer`.
 
 ## Installation
 
@@ -64,15 +64,30 @@ new OpenAI(model: string, options?: OpenAIOptions)
 ```
 
 Implements `LLM` and `ObserverAware`. `OpenAIOptions` accepts `apiKey` and the
-generation parameters `temperature`, `maxTokens`, `topP`, and `seed`, `captureIO` (below), and
+generation parameters `temperature`, `maxTokens`, `topP`, and `reasoningEffort` (see
+[Reasoning and tool calls](#reasoning-and-tool-calls)), `captureIO` (below), and
 `promptCacheRetention` and `promptCacheKey` (see [Prompt caching](#prompt-caching)).
-`maxTokens` is sent as `max_completion_tokens` (reasoning tokens included), which every Chat
-Completions model accepts; gpt-5.6 and the reasoning models reject the older `max_tokens`.
+`maxTokens` is sent as `max_output_tokens` (reasoning tokens included). `temperature` and `topP`
+are sent as given; many reasoning models reject them with a 400.
 
-- **`invoke(messages, options?)`** — `options` is `{ tools?, signal?, system? }` ([`InvokeOptions`](https://github.com/noetaris-lab/harness-types#types)). Translates harness `Message[]` and `Tool[]` to OpenAI format, calls `chat.completions.create()`, and maps the response back to an `LLMResponse` (including `tool_calls` extraction and a required `usage: { inputTokens, outputTokens, reasoningTokens?, cacheReadTokens, cacheWriteTokens?, cacheWriteTokensByTtl?, contextWindowSize? }` field; `contextWindowSize` is resolved from `@noetaris/harness-openai-models`; see [Prompt caching](#prompt-caching)). `reasoningTokens` is OpenAI's `completion_tokens_details.reasoning_tokens`, a part of `outputTokens`, present when OpenAI reports it. `reasoning` is never set: Chat Completions does not return the reasoning text.
+- **`invoke(messages, options?)`** — `options` is `{ tools?, signal?, system? }` ([`InvokeOptions`](https://github.com/noetaris-lab/harness-types#types)). Translates harness `Message[]` and `Tool[]` to Responses input items and function tools (`strict: false`), calls `responses.create()`, and maps the output items back to an `LLMResponse` (the text and the tool calls of one reply, and a required `usage: { inputTokens, outputTokens, reasoningTokens?, cacheReadTokens, cacheWriteTokens?, cacheWriteTokensByTtl?, contextWindowSize? }` field; `contextWindowSize` is resolved from `@noetaris/harness-openai-models`; see [Prompt caching](#prompt-caching)). `reasoningTokens` is OpenAI's `output_tokens_details.reasoning_tokens`, a part of `outputTokens`, present when OpenAI reports it. `reasoning` holds the text of the reasoning summaries in the output, joined by blank lines. The adapter does not ask for summaries, so it is usually absent.
 - **`withTelemetry(telemetry)`** — returns a per-call-scoped view of the adapter (an `LLM`). The harness calls it once per step, and once per branch, and installs the result as `ctx.llm`, so telemetry travels with each call — concurrent fork branches that share one instance are attributed to their own branch, with no shared field to race on. Callers outside `agent.run()` can instead pass `telemetry` on `invoke`'s options. Each `invoke` emits an `"llm.request"` event (`{ modelId, providerName: 'openai', callId }`) before the call and an `"llm.response"` event (`{ tokens: { input, output, reasoning?, cacheRead, cacheWrite? }, modelId, stopReason, providerName, contextWindowSize?, callId }`) from the response `usage` after it. If the call throws after `"llm.request"`, an `"llm.error"` event (`{ modelId, providerName, callId, error }`, with the thrown value) is emitted instead of `"llm.response"`, and the error then propagates unchanged. Each `"llm.request"` is followed by exactly one of the two, with the same `callId`, so an observer can pair them.
-- **Request scope** — inside `agent.run()`, the provider request (`chat.completions.create()`) runs inside `tc.within('llm.request', { callId })`, the scope of the `"llm.request"` event. With the OTel observer and its GenAI extension ([`@noetaris/harness-otel-genai`](https://github.com/noetaris-lab/harness-otel-genai)) the `chat` span is the active span there, so auto-instrumented HTTP calls nest under it. A provider error emits `"llm.error"` instead of `"llm.response"` and propagates unchanged.
+- **Stop reasons** — `stopReason` is `'tool_use'` when the reply has function calls, `'max_tokens'` for `incomplete_details.reason` `max_output_tokens`, and `'refusal'` for `content_filter` or a refusal part in the reply (its text goes in `text`). Anything else is `'end'`. `providerStopReason` is the raw `incomplete_details.reason`, or else the response `status` (`'completed'`). A cut-off reply returns no tool calls. A `failed` response throws.
+- **Request scope** — inside `agent.run()`, the provider request (`responses.create()`) runs inside `tc.within('llm.request', { callId })`, the scope of the `"llm.request"` event. With the OTel observer and its GenAI extension ([`@noetaris/harness-otel-genai`](https://github.com/noetaris-lab/harness-otel-genai)) the `chat` span is the active span there, so auto-instrumented HTTP calls nest under it. A provider error emits `"llm.error"` instead of `"llm.response"` and propagates unchanged.
 - **`captureIO`** (default `false`) — with `true`, `"llm.request"` also carries `messages`, `tools` and `system` (the harness values passed to `invoke`, not the translated provider payload; `tools` and `system` only when you passed them) and `"llm.response"` carries `output`, the `LLMResponse` returned to you. They may contain sensitive data. The GenAI extension records them only when its `captureInputs` / `captureOutputs` option is on as well — see [Content capture](https://github.com/noetaris-lab/harness-otel-genai#content-capture).
+
+### Reasoning and tool calls
+
+`reasoningEffort` is sent as `reasoning.effort` (`'none'`, `'minimal'`, `'low'`, `'medium'`, `'high'`, `'xhigh'`, `'max'`). The model decides which values it accepts; models without reasoning reject the field. When it is absent, the model's default applies.
+
+```ts
+const llm = new OpenAI('gpt-6.2-sol', { reasoningEffort: 'high' })
+```
+
+- **`store: false`** is always sent, so OpenAI keeps no copy of the response. There is no option to change it.
+- **Reasoning items** come back encrypted (`include: ['reasoning.encrypted_content']`). The items that came before a function call go on that tool call as `providerState.openai`, plain JSON. Copy `response.toolCalls` into the assistant message as they are, and the adapter sends the items back with their calls on the next `invoke`. The model then does not reason again from the start.
+- **Order sent back:** the first call's items, the assistant text, then each call, with a later call's items right before it.
+- Items after the last call, or in a reply without calls, are not kept. Other providers' keys in `providerState` are ignored, and badly shaped `openai` values are skipped.
 
 ### Image input
 
@@ -100,15 +115,14 @@ const response = await llm.invoke([
 - **Accepted types:** `image/jpeg`, `image/png`, `image/gif`, `image/webp`. The match is exact and case-sensitive. OpenAI's vision guide lists PNG, JPEG, WEBP and non-animated GIF.
 - **Anything else throws** before any request is sent, and no `llm.request` event is emitted:
   `Error: Unsupported image media type "image/bmp" for OpenAI. Supported: image/jpeg, image/png, image/gif, image/webp.`
-- **`data`** is raw base64. The adapter builds the `data:<mediaType>;base64,<data>` URL itself and sends it as an `image_url` part, with no `detail` field. If `data` already starts with `data:`, the prefix is not removed and ends up doubled.
-- **API shape:** the adapter calls Chat Completions (`image_url` parts). OpenAI's vision guide shows the Responses API (`input_image`), so do not copy its snippet.
+- **`data`** is raw base64. The adapter builds the `data:<mediaType>;base64,<data>` URL itself and sends it as an `input_image` part with `detail: 'auto'`. If `data` already starts with `data:`, the prefix is not removed and ends up doubled.
 - **String content** is sent as before. An array becomes one part per block, in the same order.
 - The adapter does not check that the model can read images. The provider decides.
 - Images kept in session state are stored again on every run. See [Large media in session state](https://github.com/noetaris-lab/harness/blob/main/LIMITATIONS.md).
 
 ### System prompt
 
-Pass `system` to `invoke`. The adapter sends it as the first message, with role `developer`:
+Pass `system` to `invoke`. The adapter sends it as the first input item, with role `developer`:
 
 ```ts
 await llm.invoke(messages, { system: 'You are a careful code reviewer.' })
@@ -117,11 +131,11 @@ await llm.invoke(messages, { system: 'You are a careful code reviewer.' })
 await llm.invoke(messages, {
   system: [{ type: 'text', text: styleGuide }, { type: 'text', text: 'Review the diff below.' }],
 })
-// → [{ role: 'developer', content: [{ type: 'text', text: … }, { type: 'text', text: … }] }, ...messages]
+// → [{ role: 'developer', content: [{ type: 'input_text', text: … }, { type: 'input_text', text: … }] }, ...messages]
 ```
 
-- The role is always `developer`. OpenAI's API reference says that with o1 models and newer, `developer` messages replace `system` messages.
-- A string is sent as a string; text blocks are sent as text parts, in order. A block's `cachePoint` becomes a cache breakpoint on its part (see below).
+- The role is always `developer`. OpenAI's API reference says that with o1 models and newer, `developer` messages replace `system` messages. The adapter does not use `instructions`, which cannot hold a cache breakpoint.
+- A string is sent as a string; text blocks are sent as `input_text` parts, in order. A block's `cachePoint` becomes a cache breakpoint on its part (see below).
 - No `system` option: no developer message is added. An empty string or empty array is sent as given.
 - The meaning of the option is in the [`types` README](https://github.com/noetaris-lab/harness-types#system-prompt).
 
@@ -135,7 +149,7 @@ OpenAI caches the start of long prompts by itself. On gpt-5.6 and later, the end
 await llm.invoke(messages, {
   system: [{ type: 'text', text: styleGuide, cachePoint: true }, { type: 'text', text: sessionNotes }],
 })
-// → developer content: [{ type: 'text', text: …, prompt_cache_breakpoint: { mode: 'explicit' } }, { type: 'text', text: … }]
+// → developer content: [{ type: 'input_text', text: …, prompt_cache_breakpoint: { mode: 'explicit' } }, { type: 'input_text', text: … }]
 ```
 
 - Observed on gpt-5.6 (October 2026): only the first cache point of a request takes effect, and a cache point earlier in the developer message stops the end of that message from being cached. OpenAI documents up to three. Put the most valuable cache point first.
@@ -146,8 +160,8 @@ await llm.invoke(messages, {
 **Usage.**
 
 - `usage.cacheReadTokens` is always present: the `cached_tokens` OpenAI reports, or `0` when it reports none.
-- `usage.cacheWriteTokens` is present only when OpenAI reports `cache_write_tokens`. When it is absent, the number of tokens written is unknown, not `0`.
-- `usage.inputTokens` is OpenAI's `prompt_tokens`, which already includes the cached tokens. Both cache counts are parts of it.
+- `usage.cacheWriteTokens` is OpenAI's `cache_write_tokens`, present only on models that get cache breakpoints (see above). Older models always send `0`, even when they write the cache, so there it is absent: the number of tokens written is unknown, not `0`.
+- `usage.inputTokens` is OpenAI's `input_tokens`, which already includes the cached tokens. Both cache counts are parts of it.
 - `usage.cacheWriteTokensByTtl` is `{ '30m': cacheWriteTokens }` when OpenAI reports writes (gpt-5.6 and later; 30 minutes is the only cache TTL there), and absent otherwise.
 - The `"llm.response"` event carries the same numbers as `tokens.cacheRead` / `tokens.cacheWrite` / `tokens.cacheWriteByTtl`.
 

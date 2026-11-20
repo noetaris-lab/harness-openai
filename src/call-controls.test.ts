@@ -7,7 +7,7 @@ const mockCreate = vi.fn()
 
 vi.mock('openai', () => {
   function MockOpenAISDK() {
-    return { chat: { completions: { create: mockCreate } } }
+    return { responses: { create: mockCreate } }
   }
   return { default: MockOpenAISDK }
 })
@@ -28,7 +28,10 @@ class FakeSdkAbortError extends Error {
 const MODEL = 'test-model'
 
 const stopResponse = (usage?: Record<string, unknown>) => ({
-  choices: [{ message: { role: 'assistant', content: 'ok', tool_calls: undefined }, finish_reason: 'stop' }],
+  status: 'completed',
+  incomplete_details: null,
+  error: null,
+  output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }],
   ...(usage !== undefined ? { usage } : {}),
 })
 
@@ -78,9 +81,9 @@ const marked = (text: string): TextBlock => ({ type: 'text', text, cachePoint: t
 // A model OpenAI ships before gpt-5.6: it rejects prompt_cache_breakpoint.
 const OLD_MODEL = 'gpt-4o'
 
-// Counts the content parts of translated messages that carry a cache breakpoint.
-function breakpointCount(messages: unknown): number {
-  return (messages as Array<{ content: unknown }>)
+// Counts the content parts of translated input items that carry a cache breakpoint.
+function breakpointCount(input: unknown): number {
+  return (input as Array<{ content: unknown }>)
     .flatMap((m) => (Array.isArray(m.content) ? m.content as Array<Record<string, unknown>> : []))
     .filter((part) => 'prompt_cache_breakpoint' in part)
     .length
@@ -88,7 +91,7 @@ function breakpointCount(messages: unknown): number {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  mockCreate.mockResolvedValue(stopResponse({ prompt_tokens: 10, completion_tokens: 5 }))
+  mockCreate.mockResolvedValue(stopResponse({ input_tokens: 10, output_tokens: 5 }))
 })
 
 describe('OpenAI — cancellation', () => {
@@ -159,7 +162,7 @@ describe('OpenAI — cancellation', () => {
     const controller = new AbortController()
     mockCreate.mockImplementation(async () => {
       controller.abort()
-      return stopResponse({ prompt_tokens: 10, completion_tokens: 5 })
+      return stopResponse({ input_tokens: 10, output_tokens: 5 })
     })
     const rec = recordingObserver()
 
@@ -186,11 +189,11 @@ describe('OpenAI — cancellation', () => {
 
 describe('OpenAI — usage and cache counts', () => {
 
-  it('maps cached and cache-write tokens as parts of prompt_tokens, the writes under the 30m TTL', async () => {
+  it('maps cached and cache-write tokens as parts of input_tokens, the writes under the 30m TTL', async () => {
     mockCreate.mockResolvedValue(stopResponse({
-      prompt_tokens: 100,
-      completion_tokens: 5,
-      prompt_tokens_details: { cached_tokens: 60, cache_write_tokens: 30 },
+      input_tokens: 100,
+      output_tokens: 5,
+      input_tokens_details: { cached_tokens: 60, cache_write_tokens: 30 },
     }))
     const rec = recordingObserver()
 
@@ -201,9 +204,9 @@ describe('OpenAI — usage and cache counts', () => {
   })
 
   it.each([
-    ['no prompt_tokens_details', { prompt_tokens: 10, completion_tokens: 5 }],
-    ['empty prompt_tokens_details', { prompt_tokens: 10, completion_tokens: 5, prompt_tokens_details: {} }],
-    ['prompt_tokens_details without cache fields', { prompt_tokens: 10, completion_tokens: 5, prompt_tokens_details: { audio_tokens: 0 } }],
+    ['no input_tokens_details', { input_tokens: 10, output_tokens: 5 }],
+    ['empty input_tokens_details', { input_tokens: 10, output_tokens: 5, input_tokens_details: {} }],
+    ['input_tokens_details without cache fields', { input_tokens: 10, output_tokens: 5, input_tokens_details: { audio_tokens: 0 } }],
   ])('reports cacheReadTokens 0 and no cacheWriteTokens with %s', async (_label, usage) => {
     mockCreate.mockResolvedValue(stopResponse(usage))
     const rec = recordingObserver()
@@ -216,9 +219,9 @@ describe('OpenAI — usage and cache counts', () => {
 
   it('reports a cache-write count of 0, split under the 30m TTL, when OpenAI sends 0', async () => {
     mockCreate.mockResolvedValue(stopResponse({
-      prompt_tokens: 10,
-      completion_tokens: 5,
-      prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+      input_tokens: 10,
+      output_tokens: 5,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
     }))
 
     const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
@@ -226,11 +229,25 @@ describe('OpenAI — usage and cache counts', () => {
     expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, cacheWriteTokensByTtl: { '30m': 0 } })
   })
 
+  it('reports no cache-write count for a model known to predate gpt-5.6, which always sends 0', async () => {
+    mockCreate.mockResolvedValue(stopResponse({
+      input_tokens: 4414,
+      output_tokens: 3,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+    }))
+
+    const result = await new OpenAI(OLD_MODEL).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(result.usage).not.toHaveProperty('cacheWriteTokens')
+    expect(result.usage).not.toHaveProperty('cacheWriteTokensByTtl')
+    expect(result.usage.cacheReadTokens).toBe(0)
+  })
+
   it('maps reasoning_tokens to reasoningTokens, a part of outputTokens', async () => {
     mockCreate.mockResolvedValue(stopResponse({
-      prompt_tokens: 10,
-      completion_tokens: 277,
-      completion_tokens_details: { reasoning_tokens: 267 },
+      input_tokens: 10,
+      output_tokens: 277,
+      output_tokens_details: { reasoning_tokens: 267 },
     }))
     const rec = recordingObserver()
 
@@ -241,23 +258,23 @@ describe('OpenAI — usage and cache counts', () => {
   })
 
   it('reports a reasoning count of 0 when OpenAI sends 0', async () => {
-    mockCreate.mockResolvedValue(stopResponse({ prompt_tokens: 10, completion_tokens: 5, completion_tokens_details: { reasoning_tokens: 0 } }))
+    mockCreate.mockResolvedValue(stopResponse({ input_tokens: 10, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 } }))
 
     const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
 
     expect(result.usage.reasoningTokens).toBe(0)
   })
 
-  it('omits reasoningTokens when completion_tokens_details has no reasoning count', async () => {
-    mockCreate.mockResolvedValue(stopResponse({ prompt_tokens: 10, completion_tokens: 5, completion_tokens_details: { audio_tokens: 0 } }))
+  it('omits reasoningTokens when output_tokens_details has no reasoning count', async () => {
+    mockCreate.mockResolvedValue(stopResponse({ input_tokens: 10, output_tokens: 5, output_tokens_details: { audio_tokens: 0 } }))
 
     const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
 
     expect(result.usage).not.toHaveProperty('reasoningTokens')
   })
 
-  it('sets no reasoning text: Chat Completions does not return it', async () => {
-    mockCreate.mockResolvedValue(stopResponse({ prompt_tokens: 10, completion_tokens: 277, completion_tokens_details: { reasoning_tokens: 267 } }))
+  it('sets no reasoning text when the output has no reasoning summary', async () => {
+    mockCreate.mockResolvedValue(stopResponse({ input_tokens: 10, output_tokens: 277, output_tokens_details: { reasoning_tokens: 267 } }))
 
     const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
 
@@ -316,10 +333,10 @@ describe('OpenAI — prompt cache options', () => {
 
 describe('OpenAI — system prompt and cachePoint', () => {
 
-  it('sends a string system prompt as a leading developer message', async () => {
+  it('sends a string system prompt as a leading developer item', async () => {
     await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }], { system: 'Be brief.' })
 
-    expect(params().messages).toEqual([
+    expect(params().input).toEqual([
       { role: 'developer', content: 'Be brief.' },
       { role: 'user', content: 'hi' },
     ])
@@ -330,16 +347,16 @@ describe('OpenAI — system prompt and cachePoint', () => {
       system: [{ type: 'text', text: 'rules', cachePoint: true }, { type: 'text', text: 'task' }],
     })
 
-    expect(params().messages).toEqual([
-      { role: 'developer', content: [{ type: 'text', text: 'rules', prompt_cache_breakpoint: BP }, { type: 'text', text: 'task' }] },
+    expect(params().input).toEqual([
+      { role: 'developer', content: [{ type: 'input_text', text: 'rules', prompt_cache_breakpoint: BP }, { type: 'input_text', text: 'task' }] },
       { role: 'user', content: 'hi' },
     ])
   })
 
-  it('adds no developer message when no system is given', async () => {
+  it('adds no developer item when no system is given', async () => {
     await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
 
-    expect(params().messages).toEqual([{ role: 'user', content: 'hi' }])
+    expect(params().input).toEqual([{ role: 'user', content: 'hi' }])
   })
 
   it.each([
@@ -348,7 +365,7 @@ describe('OpenAI — system prompt and cachePoint', () => {
   ])('passes %s system prompt through unchanged', async (_label, system) => {
     await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }], { system: system as string | TextBlock[] })
 
-    expect((params().messages as unknown[])[0]).toEqual({ role: 'developer', content: system })
+    expect((params().input as unknown[])[0]).toEqual({ role: 'developer', content: system })
   })
 
   it('puts system on llm.request only with captureIO', async () => {
@@ -373,12 +390,12 @@ describe('OpenAI — system prompt and cachePoint', () => {
       ],
     }])
 
-    expect(params().messages).toEqual([{
+    expect(params().input).toEqual([{
       role: 'user',
       content: [
-        { type: 'text', text: 'doc', prompt_cache_breakpoint: BP },
-        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' }, prompt_cache_breakpoint: BP },
-        { type: 'image_url', image_url: { url: 'data:image/png;base64,BBBB' } },
+        { type: 'input_text', text: 'doc', prompt_cache_breakpoint: BP },
+        { type: 'input_image', image_url: 'data:image/png;base64,AAAA', detail: 'auto', prompt_cache_breakpoint: BP },
+        { type: 'input_image', image_url: 'data:image/png;base64,BBBB', detail: 'auto' },
       ],
     }])
   })
@@ -393,7 +410,7 @@ describe('OpenAI — system prompt and cachePoint', () => {
     }], { system: [{ type: 'text', text: 'rules', cachePoint: true }] })
 
     expect(mockCreate).toHaveBeenCalledTimes(1)
-    expect(breakpointCount(params().messages)).toBe(0)
+    expect(breakpointCount(params().input)).toBe(0)
   })
 
   it('rejects a fourth cache point across system and messages before llm.request', async () => {
@@ -413,7 +430,7 @@ describe('OpenAI — system prompt and cachePoint', () => {
   it('sends three cache points', async () => {
     await new OpenAI(MODEL).invoke([{ role: 'user', content: [marked('doc')] }], { system: [marked('rules'), marked('style')] })
 
-    expect(breakpointCount(params().messages)).toBe(3)
+    expect(breakpointCount(params().input)).toBe(3)
   })
 
   it('does not count cache points for a model known to predate gpt-5.6', async () => {
@@ -423,7 +440,7 @@ describe('OpenAI — system prompt and cachePoint', () => {
     )
 
     expect(mockCreate).toHaveBeenCalledTimes(1)
-    expect(breakpointCount(params().messages)).toBe(0)
+    expect(breakpointCount(params().input)).toBe(0)
   })
 
   it('an already aborted signal wins over too many cache points', async () => {
