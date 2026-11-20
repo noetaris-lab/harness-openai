@@ -155,7 +155,7 @@ await llm.invoke(messages, {
 ```
 
 - Observed on gpt-5.6 (October 2026): only the first cache point of a request takes effect, and a cache point earlier in the developer message stops the end of that message from being cached. OpenAI documents up to three. Put the most valuable cache point first.
-- At most 3 cache points per request (system and messages together) on models that get the field; more throws before the call, with no events. Until 0.11.0 cache points were ignored, so an agent with 4 (allowed on Anthropic) now throws on gpt-5.6 and later.
+- At most 3 cache points per request (system and messages together) on models that get the field. More throws before the call, with no events. Anthropic allows 4, so an agent that also runs on Anthropic should stay within 3.
 - Models before gpt-5.6 reject the field. The adapter leaves it out, and does not count cache points, for models known by name to be older: gpt-3.5, gpt-4.x, chatgpt-, o1/o3/o4, gpt-5 through gpt-5.5, and `ft:` fine-tunes of them (`acceptsCacheBreakpoints` in `@noetaris/harness-openai-models`). There `cachePoint` has no effect.
 - Other names (Azure deployments, new models) get the field. If such a model is older than gpt-5.6, OpenAI returns a 400 `prompt_cache_breakpoint is not supported on this model`; remove `cachePoint` for it.
 
