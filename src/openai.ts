@@ -366,12 +366,15 @@ export class OpenAI implements LLM, ObserverAware {
       // prompt_tokens is already the total; the cache counts are parts of it.
       const details = response.usage?.prompt_tokens_details
       const cacheWriteTokens = details?.cache_write_tokens
+      // A part of completion_tokens, not added to it.
+      const reasoningTokens = response.usage?.completion_tokens_details?.reasoning_tokens
 
       result = {
         ...normalized,
         usage: {
           inputTokens: response.usage?.prompt_tokens ?? 0,
           outputTokens: response.usage?.completion_tokens ?? 0,
+          ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
           cacheReadTokens: details?.cached_tokens ?? 0,
           // absent when OpenAI does not report writes: unknown, not 0
           ...(cacheWriteTokens !== undefined

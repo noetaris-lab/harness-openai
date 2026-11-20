@@ -226,6 +226,44 @@ describe('OpenAI — usage and cache counts', () => {
     expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, cacheWriteTokensByTtl: { '30m': 0 } })
   })
 
+  it('maps reasoning_tokens to reasoningTokens, a part of outputTokens', async () => {
+    mockCreate.mockResolvedValue(stopResponse({
+      prompt_tokens: 10,
+      completion_tokens: 277,
+      completion_tokens_details: { reasoning_tokens: 267 },
+    }))
+    const rec = recordingObserver()
+
+    const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }], { telemetry: telemetryFor(rec.observer) })
+
+    expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 277, reasoningTokens: 267, cacheReadTokens: 0 })
+    expect(rec.response().tokens).toEqual({ input: 10, output: 277, reasoning: 267, cacheRead: 0 })
+  })
+
+  it('reports a reasoning count of 0 when OpenAI sends 0', async () => {
+    mockCreate.mockResolvedValue(stopResponse({ prompt_tokens: 10, completion_tokens: 5, completion_tokens_details: { reasoning_tokens: 0 } }))
+
+    const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(result.usage.reasoningTokens).toBe(0)
+  })
+
+  it('omits reasoningTokens when completion_tokens_details has no reasoning count', async () => {
+    mockCreate.mockResolvedValue(stopResponse({ prompt_tokens: 10, completion_tokens: 5, completion_tokens_details: { audio_tokens: 0 } }))
+
+    const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(result.usage).not.toHaveProperty('reasoningTokens')
+  })
+
+  it('sets no reasoning text: Chat Completions does not return it', async () => {
+    mockCreate.mockResolvedValue(stopResponse({ prompt_tokens: 10, completion_tokens: 277, completion_tokens_details: { reasoning_tokens: 267 } }))
+
+    const result = await new OpenAI(MODEL).invoke([{ role: 'user', content: 'hi' }])
+
+    expect(result).not.toHaveProperty('reasoning')
+  })
+
   it('reports zero counts when usage is absent', async () => {
     mockCreate.mockResolvedValue(stopResponse())
 
@@ -428,6 +466,15 @@ describe('MockOpenAI — call controls', () => {
 
     expect(rec.response().tokens).toEqual({ input: 7, output: 3 })
     expect(rec.response().tokens).not.toHaveProperty('cacheWriteByTtl')
+  })
+
+  it('llm.response tokens mirror the reasoning count of the returned usage', async () => {
+    const rec = recordingObserver()
+    const mock = new MockOpenAI(response({ inputTokens: 60, outputTokens: 40, reasoningTokens: 32 }))
+
+    await mock.invoke([], { telemetry: telemetryFor(rec.observer) })
+
+    expect(rec.response().tokens).toEqual({ input: 60, output: 40, reasoning: 32 })
   })
 
   it('llm.response tokens mirror the TTL split of the returned usage', async () => {
