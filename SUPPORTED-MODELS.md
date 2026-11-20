@@ -55,7 +55,7 @@ Leave it unset for them.
 | `gpt-6.2-astra`, `gpt-6.2-sol` | ✅ | Same as gpt-6-astra. Tool loop with `reasoningEffort: 'high'` checked: reasoning items go back with the calls |
 | `gpt-5-pro`, `gpt-5.2-pro`, `gpt-5.4-pro`, `gpt-5.5-pro` | ✅ | Rejects `temperature` |
 | `gpt-5.3-codex` | ✅ | |
-| `gpt-5-search-api` | ❌ | 400 `not supported with the Responses API` |
+| `gpt-5-search-api` | ❌ | Not on the Responses API: 400 `not supported with the Responses API`. Not planned; on Responses, OpenAI offers web search as a tool |
 
 Not on the test account, so not run: `gpt-3.5-turbo`, `gpt-4`, `gpt-4-turbo`, `gpt-4.1-nano`,
 `o1`, `o1-mini`, `o1-pro`, `o3-mini`, `o4-mini`, `gpt-5-codex`, `gpt-5.1-codex*`, `gpt-5.2-codex`,
@@ -63,9 +63,7 @@ Not on the test account, so not run: `gpt-3.5-turbo`, `gpt-4`, `gpt-4-turbo`, `g
 
 ## Known gaps
 
-| ID | Gap | Models hit | Tracked in |
-|----|-----|------------|------------|
-| O3 | The model is not on the Responses API | `gpt-5-search-api` | harness-openai#6 |
+None.
 
 ## Sources
 

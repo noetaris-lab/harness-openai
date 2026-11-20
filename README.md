@@ -6,6 +6,8 @@ OpenAI adapter for [@noetaris/harness](../core).
 
 `@noetaris/harness-openai` provides an `OpenAI` class that implements the `LLM` and `ObserverAware` interfaces from `@noetaris/harness`. It handles translation between the harness message format and the OpenAI Responses API (`responses.create`), and emits telemetry events (token usage, model ID) through an attached `Observer`.
 
+Models that are not on the Responses API, such as `gpt-5-search-api`, do not work with this adapter. [SUPPORTED-MODELS.md](SUPPORTED-MODELS.md) lists which models were checked.
+
 ## Installation
 
 ```sh
