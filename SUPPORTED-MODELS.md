@@ -47,9 +47,9 @@ Reasoning models spend `maxTokens` on reasoning first: with `maxTokens: 50`, `gp
 | `chat-latest` | ⚠️ | Tools work. A `cachePoint` is not sent, since the model rejects it. No context window |
 | `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna` | ⚠️ | Text only. Any call with tools gives 400 `Function tools with reasoning_effort are not supported ... in /v1/chat/completions` (O1). Works with `reasoning_effort: 'none'`, which the adapter cannot send (O2). Rejects `temperature` other than 1 |
 | `gpt-6-sol`, `gpt-6-luna` | ⚠️ | Same as gpt-5.6 |
-| `gpt-6.1-terra` | ⚠️ | Same as gpt-5.6. No context window (O3) |
+| `gpt-6.1-terra` | ⚠️ | Same as gpt-5.6 |
 | `gpt-6-astra`, `gpt-6.1-sol` | ⚠️ | Text only. Tools need the Responses API: these models reject `reasoning_effort: 'none'` (O1) |
-| `gpt-6.2-astra`, `gpt-6.2-sol` | ⚠️ | Same as gpt-6-astra. No context window (O3; docs: 1.05M) |
+| `gpt-6.2-astra`, `gpt-6.2-sol` | ⚠️ | Same as gpt-6-astra |
 | `gpt-5-search-api` | ⚠️ | Text only by design: the model rejects `tools` and `temperature` |
 | `gpt-5-pro`, `gpt-5.2-pro`, `gpt-5.4-pro`, `gpt-5.5-pro` | ❌ | Responses API only: 404 on Chat Completions (O1) |
 | `gpt-5.3-codex` | ❌ | Responses API only: 404 on Chat Completions (O1) |
@@ -64,7 +64,6 @@ Not on the test account, so not run: `gpt-3.5-turbo`, `gpt-4`, `gpt-4-turbo`, `g
 |----|-----|------------|------------|
 | O1 | Chat Completions cannot call tools on gpt-5.6+ / gpt-6.x with reasoning on; pro and codex models are Responses-only | gpt-5.6+, gpt-6.x, `*-pro`, `*-codex` | harness-openai#4 |
 | O2 | No `reasoningEffort` option. `'none'` would unblock tools on gpt-5.6-*, gpt-6-sol, gpt-6-luna, gpt-6.1-terra until O1 lands | same | harness-openai#4 |
-| O3 | The context-window table lacks `gpt-6.1-terra`, `gpt-6.2-astra`, `gpt-6.2-sol` | those | harness-openai-models#1 |
 | O5 | Unknown provider stop reasons (refusal, safety, content filter, malformed call) are reported as `'end'` | all | harness-types#13 |
 | O6 | No reasoning token count or reasoning text on `LLMResponse` | all | harness-types#14 |
 
