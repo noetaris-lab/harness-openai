@@ -1,6 +1,7 @@
 {
   "name": "@noetaris/harness-openai",
   "version": "0.15.0",
+  "license": "MIT",
   "description": "OpenAI adapter for @noetaris/harness",
   "type": "module",
   "repository": {
